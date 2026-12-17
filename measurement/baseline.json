@@ -1,0 +1,154 @@
+{
+  "schemas": [
+    {
+      "name": "subagent_status",
+      "description": "List, inspect, paginate, cancel, or clear background subagent jobs.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Job id; omit to list jobs"
+          },
+          "cancel": {
+            "type": "boolean",
+            "description": "Cancel the specified job"
+          },
+          "clear": {
+            "type": "boolean",
+            "description": "Remove finished jobs; optionally specify an id"
+          },
+          "taskIndex": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Zero-based index of a job's subtask result"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "UTF-8 byte offset; start at 0 and use snapshot for subsequent pages"
+          },
+          "snapshot": {
+            "type": "string",
+            "description": "Snapshot token returned by the first page"
+          }
+        }
+      }
+    },
+    {
+      "name": "subagent",
+      "description": "Delegate tasks to specialized subagents with isolated context. Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder). Default agent scope is \"user\" (from /tmp/subagent-measure/agents). To enable project-local agents in .pi/agents, set agentScope: \"both\" (or \"project\"). Available user agents: orchestrator: Plans multi-step work, dispatches subagents, and stitches their outputs together. Use this agent to decompose a request into scout/implement/review passes with explicit context handoff.; reviewer: Read-only code review with bash for running tests. Reports issues by severity, never edits code.; implement: General-purpose implementer. Full tool set, isolated context. Receives scout findings via {previous} and turns a plan into code changes.; scout: Fast read-only recon. Returns compressed context for handoff to implement/review. Cheap model, no writes.; analyst: Reviews code and reports actionable findings..",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "background": {
+            "type": "boolean",
+            "description": "Return immediately and query progress with subagent_status."
+          },
+          "agent": {
+            "type": "string",
+            "description": "Name of the agent to invoke (for single mode)"
+          },
+          "task": {
+            "type": "string",
+            "description": "Task to delegate (for single mode)"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "agent",
+                "task"
+              ],
+              "properties": {
+                "agent": {
+                  "type": "string",
+                  "description": "Name of the agent to invoke"
+                },
+                "task": {
+                  "type": "string",
+                  "description": "Task to delegate to the agent"
+                },
+                "cwd": {
+                  "type": "string",
+                  "description": "Working directory for the agent process"
+                }
+              }
+            },
+            "description": "Array of {agent, task} for parallel execution"
+          },
+          "chain": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "agent",
+                "task"
+              ],
+              "properties": {
+                "agent": {
+                  "type": "string",
+                  "description": "Name of the agent to invoke"
+                },
+                "task": {
+                  "type": "string",
+                  "description": "Task with optional {previous} placeholder for prior output"
+                },
+                "cwd": {
+                  "type": "string",
+                  "description": "Working directory for the agent process"
+                }
+              }
+            },
+            "description": "Array of {agent, task} for sequential execution"
+          },
+          "agentScope": {
+            "type": "string",
+            "enum": [
+              "user",
+              "project",
+              "both"
+            ],
+            "description": "Which agent directories to use. Default: \"user\". Use \"both\" to include project-local agents.",
+            "default": "user"
+          },
+          "confirmProjectAgents": {
+            "type": "boolean",
+            "description": "Prompt before running project-local agents. Default: true.",
+            "default": true
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Working directory for the agent process (single mode)"
+          }
+        }
+      }
+    }
+  ],
+  "dispatch": {
+    "arguments": {
+      "agent": "analyst",
+      "task": "Review the authentication changes and report any security risks.",
+      "background": true
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "Background subagent job: 00000000-0000-0000-0000-000000000000"
+      }
+    ]
+  },
+  "status": {
+    "arguments": {
+      "id": "00000000-0000-0000-0000-000000000000"
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"id\":\"00000000-0000-0000-0000-000000000000\",\"status\":\"running\",\"cancelRequested\":false,\"mode\":\"single\",\"results\":[{\"agent\":\"analyst\",\"agentSource\":\"unknown\",\"task\":\"Review the authentication changes and report any security risks.\",\"status\":\"pending\",\"exitCode\":null,\"messages\":[],\"stderr\":\"\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"cost\":0,\"contextTokens\":0,\"turns\":0}}],\"isError\":false}"
+      }
+    ]
+  },
+  "completion": "Subagent 00000000-0000-0000-0000-000000000000: completed. Use subagent_status to inspect the result."
+}

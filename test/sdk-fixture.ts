@@ -1,0 +1,78 @@
+import { expect } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fauxProvider } from "@earendil-works/pi-ai";
+import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import extension from "../src/extension.ts";
+
+export async function until<T>(probe: () => T | Promise<T>) {
+	for (let i = 0; i < 500; i++) {
+		const result = await probe();
+		if (result) return result;
+		await Bun.sleep(15);
+	}
+	throw new Error("Expected worker state did not arrive");
+}
+
+export async function fixture(maxConcurrency?: number) {
+	const root = mkdtempSync(join(tmpdir(), "pi-sdk-job-"));
+	if (maxConcurrency !== undefined) {
+		writeFileSync(join(root, "subagents.json"), JSON.stringify({ maxConcurrency }));
+		mkdirSync(join(root, ".pi"));
+		writeFileSync(join(root, ".pi", "subagents.json"), JSON.stringify({ maxConcurrency: 128 }));
+	}
+	const previous = { ...process.env };
+	process.env.PI_CODING_AGENT_DIR = root;
+	process.env.HC_TERMINAL_ID = "t99";
+	delete process.env.PI_LITE_WORKER;
+	const runtime = await ModelRuntime.create({
+		authPath: join(root, "auth.json"), modelsPath: null, modelsStorePath: join(root, "store.json"),
+		allowModelNetwork: false, refreshOnCreate: false,
+	});
+	const fake = fauxProvider({ provider: "offline", models: [{id: "fixture"}] });
+	runtime.registerNativeProvider(fake.provider);
+	const tools: Record<string, any> = {}, handlers: Record<string, Function[]> = {}, commands: Record<string, any> = {};
+	const labels: any[] = [], notices: string[] = [];
+	const ctx = {
+		cwd: root, mode: "tui", hasUI: true, ui: {
+			notify: (message: string) => notices.push(message),
+			confirm: async (_title: string, message: string) => { notices.push(message); return false; },
+		},
+		model: fake.getModel(), modelRegistry: new ModelRegistry(runtime),
+		sessionManager: { getSessionId: () => "test" },
+	};
+	extension({
+		on(name: string, handler: Function) { (handlers[name] ??= []).push(handler); },
+		registerTool(tool: any) { tools[tool.name] = tool; },
+		registerCommand(name: string, command: any) { commands[name] = command; },
+		sendMessage() {}, appendEntry() {},
+		async exec(command: string, args: string[]) {
+			assertLabel(command, args);
+			const value = args[2].slice("gitui.children=".length);
+			labels.push(value && JSON.parse(value));
+			return {code: 0};
+		},
+	} as any);
+	function assertLabel(command: string, args: string[]) {
+		expect(command).toBe("hc");
+		expect(args.slice(0, 2)).toEqual(["label", "t99"]);
+		expect(args[2]).toStartWith("gitui.children=");
+	}
+	for (const start of handlers.session_start) await start({reason: "startup"}, ctx);
+	return {
+		fake, labels, notices, root,
+		run: (args: object) => tools.subagent.execute("call", args, undefined, undefined, ctx),
+		status: async (id: string, taskIndex?: number) => (await tools.subagent_status.execute("status", { id, taskIndex })).details,
+		cancel: (id: string) => tools.subagent_status.execute("cancel", { id, cancel: true }),
+		command: (text: string) => commands.tasks.handler(text, ctx),
+		async close() {
+			for (const stop of handlers.session_shutdown) await stop({reason: "quit"});
+			for (const key of ["PI_CODING_AGENT_DIR","HC_TERMINAL_ID","PI_LITE_WORKER"]) {
+				if (previous[key] === undefined) delete process.env[key];
+				else process.env[key] = previous[key];
+			}
+			rmSync(root, { recursive: true, force: true });
+		},
+	};
+}

@@ -1,0 +1,25 @@
+{
+  "name": "pi-subagents-lite",
+  "version": "0.1.0",
+  "description": "Pi subagent tool with dynamically discovered user agents",
+  "type": "module",
+  "license": "MIT",
+  "keywords": ["pi-package"],
+  "files": ["src", "agents", "LICENSE", "README.md"],
+  "scripts": {
+    "test": "bun test"
+  },
+  "pi": {
+    "extensions": ["./src/extension.ts"]
+  },
+  "dependencies": {
+    "proper-lockfile": "^4.1.2"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  }
+}
