@@ -92,14 +92,18 @@ function harness(cwd: string) {
 	function instance(runner: number) {
 		const tools: Record<string, any> = {};
 		const events: Record<string, Function> = {};
-		let tasks: Function;
+		const commands: Record<string, Function> = {};
+		let activeTools: string[] | undefined;
 		const ctx = { cwd, sessionManager: manager, hasUI: true, mode: "tui", model: { provider: "fixture", id: "mock" },
 			thinkingLevel: "high", ui: { notify: (text: string) => notices.push(text) } };
 		register({
 			on(name: string, handler: Function) { events[name] = handler; },
-			registerCommand(_name: string, cmd: any) { tasks = cmd.handler; },
+			registerCommand(name: string, cmd: any) { commands[name] = cmd.handler; },
 			appendEntry(type: string, value: number) { if (type === "subagent-cost") costs.push(value); },
 			registerTool(tool: any) { tools[tool.name] = tool; },
+			getActiveTools: () => activeTools ?? Object.keys(tools),
+			getAllTools: () => Object.values(tools),
+			setActiveTools(names: string[]) { activeTools = names; },
 			async exec(command: string, args: string[]) {
 				expect([command, ...args.slice(0, 2)]).toEqual(["hc", "label", "t7"]);
 				labels.push(args[2].slice("gitui.children=".length));
@@ -123,7 +127,8 @@ function harness(cwd: string) {
 		return {
 			start: (reason = "startup") => events.session_start({ reason }, ctx),
 			stop: (reason = "quit") => events.session_shutdown({ reason }, ctx),
-			tasks: (args: string) => tasks(args, ctx),
+			tasks: (args: string) => commands.tasks(args, ctx),
+			toggle: (args: "on" | "off") => commands.subagents(args, ctx),
 			async dispatch(params: object) {
 				const value = await tools.subagent.execute("call", "resume" in params ? params : { ...params, backend: "native" }, undefined, undefined, ctx);
 				return value.content[0].text.split(": ")[1] as string;
@@ -220,6 +225,11 @@ test("a foreground continuation stays available to /tasks only until the next di
 		worker.event({ type: "result", status: "completed", text: "Second answer" });
 		await foreground;
 		await until(() => labels.at(-1)?.includes('"action":"Idle"') && labels.at(-1)?.includes('"n":2'));
+		await master.toggle("off");
+		await master.tasks("2 blocked");
+		expect(notices.at(-1)).toContain("Run /subagents on to resume tasks.");
+		expect(worker.commands).toHaveLength(2);
+		await master.toggle("on");
 		await master.tasks("2 Third");
 		expect(worker.commands.at(-1)).toMatchObject({ type: "task", text: "Third" });
 		expect(workers).toHaveLength(1);

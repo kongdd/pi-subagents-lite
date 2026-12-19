@@ -45,6 +45,7 @@ export async function fixture(maxConcurrency?: number) {
 	extension({
 		on(name: string, handler: Function) { (handlers[name] ??= []).push(handler); },
 		registerTool(tool: any) { tools[tool.name] = tool; },
+		getActiveTools: () => Object.keys(tools),
 		registerCommand(name: string, command: any) { commands[name] = command; },
 		sendMessage(message: { customType: string; content: string; display: boolean }, options: unknown) {
 			sent.push({ customType: message.customType, content: message.content, display: message.display, options });

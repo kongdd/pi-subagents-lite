@@ -2,6 +2,10 @@
 
 The main agent plans, delegates, and verifies. The built-in roles are `scout`, `worker`, and `reviewer`. User definitions in `~/.pi/agent/agents` (or `$PI_CODING_AGENT_DIR/agents`) override defaults with the same name. Descriptions refresh at session start; existing user files are never modified.
 
+When the `subagent` tool is active, the extension adds a rule to Pi’s default system prompt: delegate non-trivial coding tasks by default, handle simple questions and small edits directly, and honor requests not to delegate. No `AGENTS.md` changes are needed.
+
+Use `/subagents off` to disable the subagent tools and their prompt rules for this Pi session, and `/subagents on` to re-enable them. Existing tasks are not stopped; use `/tasks` to view or steer them and `/killagents` to cancel them. Resuming a task requires `/subagents on`.
+
 ### SDK teams
 
 To let an agent delegate, provide a `team` on a new SDK task (also valid on each `tasks` item or `chain` step). The roster grants permission; it does not launch anyone until the manager calls its local `subagent` tool.

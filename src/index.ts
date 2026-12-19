@@ -1105,6 +1105,15 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 	let session: { manager: Session; id: string } | undefined;
 	let retired = false;
 	let bindingVersion = 0;
+	const setSubagentTools = (enabled: boolean) => {
+		const active = new Set(pi.getActiveTools());
+		for (const { name } of pi.getAllTools()) {
+			if (name !== "subagent" && !name.startsWith("subagent_")) continue;
+			if (enabled) active.add(name);
+			else active.delete(name);
+		}
+		pi.setActiveTools([...active]);
+	};
 	pi.on("session_start", async (event, ctx) => {
 		const manager = ctx.sessionManager;
 		session = manager && { manager, id: manager.getSessionId() };
@@ -1121,6 +1130,8 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 		}
 		if (!reusedRuntime) runtime.configurePool(ctx);
 		runtime.attach(pi, ctx, native);
+		const toggle = manager?.getEntries?.().findLast(entry => entry.type === "custom" && entry.customType === "subagents-enabled");
+		if (toggle?.type === "custom" && typeof toggle.data === "boolean") setSubagentTools(toggle.data);
 	});
 	pi.on("session_shutdown", async (event) => {
 		if (retired) return;
@@ -1138,7 +1149,22 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 		timer.unref();
 		handoffs.set(manager, { runtime, id, timer });
 	});
-	pi.registerCommand("subagents", modelSettingsCommand);
+	pi.registerCommand("subagents", {
+		description: "Enable or disable subagent tools for this session (on/off), or configure role models (local/global)",
+		async handler(args, ctx) {
+			if (retired) return;
+			const action = args.trim();
+			if (action !== "on" && action !== "off") return modelSettingsCommand.handler(args, ctx);
+
+			const enabled = action === "on";
+			setSubagentTools(enabled);
+			if (enabled && !pi.getActiveTools().includes("subagent")) {
+				return ctx.ui.notify("The subagent tool is unavailable in this session.", "warning");
+			}
+			pi.appendEntry("subagents-enabled", enabled);
+			ctx.ui.notify(enabled ? "Subagents enabled." : "Subagents disabled. Existing tasks are not stopped.", "info");
+		},
+	});
 	registerTaskControls(pi, () => {
 		if (retired || !runtime.tasksView.manage) throw new Error("Start a fresh Pi session to control SDK tasks.");
 		return runtime.tasksView;
@@ -1160,6 +1186,9 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 		async handler(args, ctx) {
 			if (retired) return;
 			await runtime.tasksView.command.handler(args, ctx, async (resume, task) => {
+				if (!pi.getActiveTools().includes("subagent")) {
+					return ctx.ui.notify("Subagents are disabled. Run /subagents on to resume tasks.", "warning");
+				}
 				const result = await subagent.execute("tasks", { resume, task, background: true }, undefined, undefined, ctx);
 				const first = result.content[0];
 				if (first?.type === "text") ctx.ui.notify(first.text, result.details.isError ? "warning" : "info");
@@ -1327,6 +1356,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 			`To enable project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
 		].join(" "),
 		promptGuidelines: [
+			"Use subagent by default for non-trivial coding tasks: delegate bounded work, verify the results, and summarize. Handle simple questions and small edits directly, and honor requests not to delegate.",
 			"Use the default SDK backend for new subagents. Choose native or json only on explicit request.",
 			"When asked to convene a panel, use discussion rather than parallel tasks. For N experts plus a moderator provide exactly N complementary roles and include the available evidence in topic.",
 			`Choose the number of SDK tasks and their concurrency yourself. The session shares up to ${runtime.maxConcurrency} slots. Parallelize independent work, limit heavy or rate-limited batches, and serialize conflicting writes.`,

@@ -104,6 +104,15 @@ export default function (pi) {
 		const pid = readFileSync(`${files[1]}.pid`, "utf8");
 		await until(() => latest()?.children.length === slots + 1);
 		const labelSession = latest()!.session;
+		const toggle = (args: string) => master.extensionRunner.getCommand("subagents")!.handler(args, master.extensionRunner.createCommandContext());
+		const toolsBefore = master.getActiveToolNames();
+		const delegationRule = "Use subagent by default for non-trivial coding tasks";
+		expect(toolsBefore).toContain("subagent");
+		expect(master.systemPrompt).toContain(delegationRule);
+		await toggle("off");
+		const otherTools = toolsBefore.filter((name) => !/^subagent(?:_|$)/.test(name));
+		expect(master.getActiveToolNames()).toEqual(otherTools);
+		expect(master.systemPrompt).not.toContain(delegationRule);
 		await command("2 before reload");
 		expect(notices.at(-1)).toContain("queued for the next turn");
 		const oldRunner = master.extensionRunner;
@@ -121,6 +130,10 @@ export default function (pi) {
 			expect(notices.some((line) => line.includes("instruction delivered"))).toBe(false);
 		} });
 		expect(master.extensionRunner).not.toBe(oldRunner);
+		expect(master.getActiveToolNames()).toEqual(otherTools);
+		await toggle("on");
+		expect(new Set(master.getActiveToolNames())).toEqual(new Set(toolsBefore));
+		expect(master.systemPrompt).toContain(delegationRule);
 		expect(master.extensionRunner.createContext().sessionManager).toBe(sessionManager);
 		expect(modules).toHaveLength(2);
 		expect(modules[1]).not.toBe(modules[0]);
