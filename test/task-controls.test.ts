@@ -3,10 +3,12 @@ import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { fauxAssistantMessage as reply, fauxToolCall } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fixture, until } from "./sdk-fixture.ts";
 import { inboxes } from "../src/sdk/instructions.ts";
+import { registerTaskControls } from "../src/sdk/task-controls.ts";
 import { createTaskMail } from "../src/sdk/task-mail.ts";
-import type { Entry } from "../src/view/tasks-view.ts";
+import type { createTasksView, Entry } from "../src/view/tasks-view.ts";
 
 const task = { agent: "worker", task: "collect evidence" };
 const message = (target: string, text: string) => reply(fauxToolCall("subagent_sendMessage", { target, text }), { stopReason: "toolUse" });
@@ -19,6 +21,60 @@ async function socket(f: Awaited<ReturnType<typeof fixture>>) {
 		...(text === undefined ? [] : [JSON.stringify({ text })]),
 	])).stdout);
 }
+
+test("only the master registers the transfer tool; it forwards valid task numbers or null", async () => {
+	const previous = process.env.PI_LITE_WORKER;
+	const tools = new Map<string, Parameters<ExtensionAPI["registerTool"]>[0]>();
+	const pi = { registerTool: (tool: Parameters<ExtensionAPI["registerTool"]>[0]) => tools.set(tool.name, tool) } as unknown as ExtensionAPI;
+	const calls: [number, number | null][] = [];
+	const transfer = (target: number, leader: number | null) => {
+		calls.push([target, leader]);
+		if (target === leader) throw new Error("Invalid manager");
+		return { target, leader };
+	};
+	let view = { transfer } as ReturnType<typeof createTasksView>;
+	try {
+		process.env.PI_LITE_WORKER = "1";
+		registerTaskControls(pi, () => view);
+		expect(tools.has("subagent_transfer")).toBe(false);
+		expect(tools.has("subagent_sendMessage")).toBe(true);
+		delete process.env.PI_LITE_WORKER;
+		registerTaskControls(pi, () => view);
+		const tool = tools.get("subagent_transfer")!;
+		const run = (args: object) => tool.execute("test", args, undefined, undefined, {} as ExtensionContext);
+		for (const args of [{}, { target: 1 }, { target: "1", leader: null }, { target: 2, leader: 0 },
+			{ target: 2, leader: 1.5 }, { target: 0, leader: null }, { target: 2 ** 53, leader: null }]) {
+			await expect(run(args)).rejects.toThrow("positive SDK task number");
+		}
+		expect(calls).toEqual([]);
+		expect((await run({ target: 2, leader: 1 })).details).toEqual({ target: 2, leader: 1 });
+		expect((await run({ target: 2, leader: null })).details).toEqual({ target: 2, leader: null });
+		await expect(run({ target: 2, leader: 2 })).rejects.toThrow("Invalid manager");
+		expect(calls).toEqual([[2, 1], [2, null], [2, 2]]);
+		view = {} as ReturnType<typeof createTasksView>;
+		await expect(run({ target: 2, leader: 1 })).rejects.toThrow("Start a fresh Pi session");
+	} finally {
+		if (previous === undefined) delete process.env.PI_LITE_WORKER; else process.env.PI_LITE_WORKER = previous;
+	}
+});
+
+test("an SDK subordinate cannot invoke the master's transfer tool", async () => {
+	const f = await fixture();
+	let rejected: boolean | undefined;
+	try {
+		f.fake.setResponses([
+			reply(fauxToolCall("subagent_transfer", { target: 1, leader: null }), { stopReason: "toolUse" }),
+			ctx => {
+				const result = ctx.messages.findLast(m => m.role === "toolResult" && m.toolName === "subagent_transfer");
+				if (result?.role === "toolResult") rejected = result.isError;
+				return reply("done");
+			},
+		]);
+		const result = await f.run({ ...task, background: false });
+		expect(result.content[0].text).toBe("done");
+		expect(rejected).toBe(true);
+	} finally { await f.close(); }
+});
 
 test("Master interrupts a blocked generation; old work exits before the next request", async () => {
 	const f = await fixture(1);
@@ -176,6 +232,21 @@ test("private messages bind replies to the actual sender; same names in other te
 	expect(() => send({ target: "b", text: "again?" }, "q3", "id0")).toThrow("not active");
 });
 
+test("a report can address its top-level manager by agent name without broadening sibling aliases", () => {
+	const usage = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const rows: Entry[] = [
+		{ number: 1, task: "", sdk: { id: "lead", member: "manager", controller: new AbortController() }, child: { agent: "scout", task: "", status: "running", messages: [], usage } },
+		{ number: 2, task: "", sdk: { id: "report", parentId: "lead", member: "report", controller: new AbortController() }, child: { agent: "worker", task: "", status: "running", messages: [], usage } },
+		{ number: 3, task: "", sdk: { id: "sibling", parentId: "lead", member: "other", controller: new AbortController() }, child: { agent: "worker", task: "", status: "running", messages: [], usage } },
+	];
+	for (const row of rows) inboxes.set(row.child, async () => true);
+	const send = createTaskMail(() => rows);
+	expect(send({ target: "scout", text: "hello" }, "a", "report").state).toBe("queued");
+	expect(() => send({ target: "worker", text: "hello" }, "b", "report")).toThrow("authorized");
+	rows[2].sdk!.member = "scout";
+	expect(() => send({ target: "scout", text: "hello" }, "c", "report")).toThrow("authorized");
+});
+
 test("Master sends data once, not as a user instruction; worker can ask for help", async () => {
 	const f = await fixture();
 	const gate = Promise.withResolvers<void>();
@@ -200,4 +271,48 @@ test("Master sends data once, not as a user instruction; worker can ask for help
 		expect((await f.control("sendMessage", args)).details.state).toBe("delivered");
 		await until(() => f.sent.some(s => s.content.includes("need more evidence")));
 	} finally { gate.resolve(); await f.close(); }
+});
+
+
+test("foreground team report asks Master once using a follow-up message", async () => {
+	const f = await fixture(2);
+	let context = "";
+	try {
+		const help = fauxToolCall("subagent_sendMessage", { target: "@master", text: "need guidance", requestId: "help" });
+		f.fake.setResponses([
+			reply(fauxToolCall("subagent", { agent: "helper", task: "investigate" }), { stopReason: "toolUse" }),
+			reply(help, { stopReason: "toolUse" }),
+			reply(fauxToolCall("subagent_sendMessage", { target: "@master", text: "need guidance", requestId: "help" }), { stopReason: "toolUse" }),
+			ctx => { context = JSON.stringify(ctx.messages); return reply("report complete"); },
+			reply("team complete"),
+		]);
+		const result = await f.run({ ...task, team: [{ name: "helper", agent: "worker" }], background: false });
+		expect(result.content[0].text).toBe("team complete");
+		expect(context).toContain("forwarded");
+		const messages = f.sent.filter(s => s.content.includes("need guidance"));
+		expect(messages).toHaveLength(1);
+		expect(messages[0].options).toEqual({ triggerTurn: true, deliverAs: "followUp" });
+	} finally { await f.close(); }
+});
+
+test("receipt lookup remains bound to sender and original arguments after names become ambiguous", () => {
+	const usage = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const rows: Entry[] = ["sender", "recipient", "other"].map((member, i) => ({
+		number: i + 1, task: "", sdk: { id: member, member, parentId: "lead", controller: new AbortController() },
+		child: { agent: "worker", task: "", status: "running", messages: [], usage },
+	}));
+	let deliveries = 0, signals = 0;
+	for (const row of rows) inboxes.set(row.child, async () => { deliveries++; return true; });
+	const send = createTaskMail(() => rows, () => { signals++; });
+	const args = { target: "recipient", text: "hello" };
+	const receipt = send(args, "key", "sender");
+	rows[2].sdk!.member = "recipient";
+	expect(send(args, "key", "sender")).toBe(receipt);
+	expect(() => send({ ...args, text: "changed" }, "key", "sender")).toThrow("different arguments");
+	expect(() => send({ ...args, target: "other" }, "key", "sender")).toThrow("different arguments");
+	expect(deliveries).toBe(1);
+	expect(signals).toBe(1);
+	expect(send(args, "key", "other").id).not.toBe(receipt.id);
+	expect(deliveries).toBe(2);
+	expect(() => send({ target: "@master", text: "help" }, "help", "sender")).toThrow("Master messaging is unavailable");
 });

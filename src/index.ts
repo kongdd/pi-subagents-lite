@@ -16,6 +16,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
@@ -46,11 +47,12 @@ import { messageTool } from "./sdk/task-mail.ts";
 import { createBridge, type WorkerEvent } from "./native/native-bridge.ts";
 import { closeTerminal, launchTerminal } from "./native/native-terminal.ts";
 import { getPiInvocation } from "./native/pi-invocation.ts";
-import { childAction, createTasksView, herdrParent, short } from "./view/tasks-view.ts";
+import { childAction, createTasksView, herdrParent, parseStoredTask, short } from "./view/tasks-view.ts";
 import { runSdkWorker } from "./sdk/sdk-worker.ts";
 import { quotaWaitSeconds, registerTaskModels, type LiveModel } from "./sdk/live-model.ts";
 import { createSlotPool, type Slots } from "./sdk/slots.ts";
-import { createMemberPool, taskReferences, type Checkpoint, type ReusePolicy } from "./sdk/member-pool.ts";
+import { createMemberPool, createSessionMemberArchive, taskReferences, type Checkpoint, type ReusePolicy } from "./sdk/member-pool.ts";
+import { checkpointAction } from "./sdk/member-history.ts";
 import { startTeam, Team, type TeamSeat } from "./team.ts";
 import { resolveTask, type ResolvedAgent, untrustedAgents } from "./dispatch-plan.ts";
 import {
@@ -188,6 +190,8 @@ type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
 interface DispatchDefaults {
 	reuse?: ReusePolicy;
 	reuseTask?: string;
+	archiveTask?: { job: string; index: number };
+	archiveResume?: boolean;
 	independent?: boolean;
 	reusedFrom?: string;
 	team?: TeamSeat;
@@ -601,6 +605,7 @@ const Reuse = Type.Union([
 });
 
 const TaskItem = Type.Object({
+	name: Type.Optional(Type.String({ description: "Optional SDK task display name" })),
 	reuse: Type.Optional(Reuse),
 	team: Type.Optional(Team),
 	agent: Type.String({ description: "Name of the agent to invoke" }),
@@ -609,6 +614,7 @@ const TaskItem = Type.Object({
 });
 
 const ChainItem = Type.Object({
+	name: Type.Optional(Type.String({ description: "Optional SDK task display name" })),
 	reuse: Type.Optional(Reuse),
 	team: Type.Optional(Team),
 	agent: Type.String({ description: "Name of the agent to invoke" }),
@@ -623,6 +629,7 @@ const AgentScopeSchema = Type.Enum(["user", "project", "both"], {
 });
 
 const SubagentParams = Type.Object({
+	name: Type.Optional(Type.String({ description: "Optional SDK task display name (single mode)" })),
 	reuse: Type.Optional(Reuse),
 	team: Type.Optional(Team),
 	discussion: Type.Optional(Discussion),
@@ -877,31 +884,75 @@ function createRuntime(native: NativeDispatch) {
 				? createUnstartedResult(name, task, step, "skipped", "Canceled before starting")
 				: createUnstartedResult(name, task, step, "failed", "No free SDK slot for delegation.");
 		}
+		let claim: ReturnType<NonNullable<typeof archive>["claim"]>;
 		try {
 			// Native sessions keep their own terminal. SDK and JSON workers use checkpoints.
 			const generation = sessionGeneration;
-			if (defaults.previous) delete defaults.previous.references;
+			if (defaults.archiveResume && defaults.reusedFrom && archive) {
+				claim = archive.claim(defaults.reusedFrom);
+				if (!claim) return createUnstartedResult(name, task, step, "failed", "Resume history was claimed by another session.");
+				args[0] = { ...defaults, previous: { ...claim.checkpoint, references: undefined } };
+			} else if (defaults.previous) delete defaults.previous.references;
 			if (defaults.reuse) {
 				const member = checkpoints.selectMember(defaults.reuse, args[1], defaults.reuseTask ?? task);
 				if (member) {
 					trimCheckpoints(member.reusedFrom);
-					args[0] = { ...defaults, ...member };
+					args[0] = { ...args[0], ...member };
+				} else if (archive && defaults.archiveTask && agent) {
+					const refs = taskReferences(defaults.reuseTask ?? task);
+					const ids = defaults.reuse === "auto" ? archive.list().map(record => record.id).reverse() : defaults.reuse;
+					const candidates = ids.flatMap(id => {
+						const saved = archive?.peek(id)?.checkpoint;
+						if (!saved?.references || saved.cwd !== args[1].cwd || !isDeepStrictEqual(saved.agent, agent)) return [];
+						const score = [...refs].filter(ref => saved.references!.has(ref)).length;
+						return defaults.reuse === "auto" && !score ? [] : [{ id, score }];
+					}).sort((a, b) => b.score - a.score);
+					for (const candidate of candidates) {
+						claim = archive.claim(candidate.id);
+						if (!claim) continue;
+						args[0] = { ...args[0], previous: { ...claim.checkpoint, references: undefined }, reusedFrom: claim.id };
+						break;
+					}
 				}
+			}
+			let staged: Checkpoint | undefined;
+			const stagedId = claim?.id ?? randomUUID();
+			if (defaults.archiveTask && archive) {
+				args[0] = { ...args[0], save: checkpoint => { staged = checkpoint; return stagedId; } };
 			}
 			const result = parent && agent && !defaults.previous && agent.maxTurns === undefined && agent.tools !== null
 				? await runNativeAgent(native, sessions, parent, ...args)
 				: await runSingleAgentUnrestricted(...args);
+			if (staged && generation === sessionGeneration) {
+				const saved = defaults.archiveTask && result.status === "completed" && staged.references &&
+					tasksView.memberSnapshot(defaults.archiveTask.job, stagedId, defaults.archiveTask.index, result);
+				if (saved && archive) {
+					const original = claim && parseStoredTask(claim.metadata);
+					if (original) Object.assign(saved, { number: original.number, id: original.id, member: original.member });
+					const action = checkpointAction(staged.bytes, message => childAction({ ...result, messages: [message], action: undefined, summary: undefined }));
+					const preview = action && short(action, 80) === action && Buffer.from(JSON.stringify({ ...saved, action }));
+					const metadata = preview && preview.length <= 64 * 1024 ? preview : Buffer.from(JSON.stringify(saved));
+					const member = { id: stagedId, checkpoint: staged, metadata };
+					const ok = claim ? archive.replace(claim.id, claim.token, member) : archive.save(member);
+					if (ok) {
+						if (claim && defaults.archiveTask) tasksView.continueMember(claim.id, defaults.archiveTask.job, defaults.archiveTask.index);
+						claim = undefined;
+					} else if (!claim) result.resumeId = saveCheckpoint(staged);
+				} else if (!claim) result.resumeId = saveCheckpoint(staged);
+			}
 			if (generation === sessionGeneration && result.usage.cost > 0) {
 				pendingCost += result.usage.cost;
 				flushCost();
 			}
 			return result;
 		} finally {
+			if (claim) archive?.release(claim.id, claim.token);
 			pool.release(slots);
 		}
 	};
 
 	let sessionGeneration = 0;
+	let archive: ReturnType<typeof createSessionMemberArchive> | undefined;
 	let checkpoints = createMemberPool({});
 	const trimCheckpoints = (protectedId?: string) => {
 		let bytes = 0;
@@ -919,7 +970,7 @@ function createRuntime(native: NativeDispatch) {
 		trimCheckpoints(id);
 		return id;
 	};
-	const hasResume = (id: string) => checkpoints.has(id) || sessions.get(id) !== undefined;
+	const hasResume = (id: string) => !!archive?.peek(id) || checkpoints.has(id) || sessions.get(id) !== undefined;
 	const refreshResume = (result: SingleResult) => {
 		if (result.resumeId && !hasResume(result.resumeId)) {
 			delete result.resumeId;
@@ -931,9 +982,21 @@ function createRuntime(native: NativeDispatch) {
 		...(result?.resumeId ? { resumeId: result.resumeId } :
 			result?.resumeUnavailable ? { resumeUnavailable: result.resumeUnavailable } : {}),
 	});
-	const tasksView = createTasksView();
+	const tasksView = createTasksView(enqueueNotification);
+	function archiveSession(members: ReturnType<typeof createSessionMemberArchive>) {
+		archive = members;
+		for (const { id, metadata } of members.list()) {
+			const saved = parseStoredTask(metadata);
+			if (!saved) continue;
+			const preview = "action" in saved && typeof saved.action === "string" && saved.action.length <= 80 ? saved.action : undefined;
+			tasksView.restoreMember(saved, id, () => members.readHistory(id, metadata), preview);
+		}
+	}
 	const sessions = nativeSessions(tasksView.forgetTerminal, enqueueNotification);
-	const childNotifications = createChildNotifications(enqueueNotification, tasksView.reference, tasksView.reference);
+	const childNotifications = createChildNotifications(enqueueNotification, tasksView.reference, tasksView.reference, {
+		routeCompletion: tasksView.routeCompletion,
+		signalCompletionToMaster: tasksView.signalCompletionToMaster,
+	});
 	const snapshots = new Map<string, Snapshot>();
 	const jobs = new Map<string, {
 		controller: AbortController;
@@ -1033,7 +1096,7 @@ function createRuntime(native: NativeDispatch) {
 			if (from !== 0) return;
 			notify?.(short(stripTerminalSequences(`${speaker} · ${text}`), 320), "info");
 		},
-		jobs, snapshots, get checkpoints() { return checkpoints; }, sessions, hasResume, tasksView, runSingleAgent, saveCheckpoint, refreshResume, resumeInfo,
+		jobs, snapshots, get checkpoints() { return checkpoints; }, get archive() { return archive; }, sessions, hasResume, tasksView, runSingleAgent, saveCheckpoint, refreshResume, resumeInfo,
 		configurePool(ctx: ExtensionContext) {
 			const sessionFile = ctx.sessionManager?.getSessionFile?.();
 			if (!sessionFile) return;
@@ -1041,11 +1104,20 @@ function createRuntime(native: NativeDispatch) {
 				const archive = createMemberPool({ path: path.join(getAgentDir(), "subagent-members", "pool.sqlite"), scope: fs.realpathSync(ctx.cwd) });
 				checkpoints.close();
 				checkpoints = archive;
+				const sessionId = ctx.sessionManager.getSessionId();
+				if (sessionId) {
+					const members = createSessionMemberArchive(path.join(getAgentDir(), "subagent-members", "pool.sqlite"), { session: sessionId, cwd: fs.realpathSync(ctx.cwd) });
+					archiveSession(members);
+				}
 			} catch (error) {
 				ctx.ui?.notify?.(`Subagent history persistence unavailable: ${String(error)}`, "warning");
 			}
 		},
 		clearJob, retainFinished, conclusion, concise, childNotifications, enqueueNotification, trimCheckpoints,
+		forwardTaskMessage(content: string) {
+			if (!sendMessage) throw new Error("Master messaging is unavailable for this task.");
+			sendMessage({ customType: "subagent-message", content, display: true }, { triggerTurn: true, deliverAs: "followUp" });
+		},
 		get generation() { return sessionGeneration; },
 		attach(pi: ExtensionAPI, ctx?: ExtensionContext, dispatch = native) {
 			// New launches use the new module; in-flight workers keep their original transport.
@@ -1078,6 +1150,7 @@ function createRuntime(native: NativeDispatch) {
 			jobs.clear();
 			for (const job of active) job.controller.abort();
 			await Promise.all([clearTasks, ...active.map((job) => job.completion)]);
+			archive?.close();
 			await sessions.close();
 		},
 	};
@@ -1361,7 +1434,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 			"When asked to convene a panel, use discussion rather than parallel tasks. For N experts plus a moderator provide exactly N complementary roles and include the available evidence in topic.",
 			`Choose the number of SDK tasks and their concurrency yourself. The session shares up to ${runtime.maxConcurrency} slots. Parallelize independent work, limit heavy or rate-limited batches, and serialize conflicting writes.`,
 			"Ordinary SDK worker/scout tasks automatically reuse matching file or symbol history. Set reuse: false for independent review or a fresh start; auto and ranked resumeIds are explicit alternatives.",
-			"Dispatch subagents in the background unless the user explicitly requests synchronous execution. After dispatch, briefly acknowledge and end your turn. Do not poll or wait: each child notifies you automatically.",
+			"Dispatch subagents in the background unless the user explicitly requests synchronous execution. After dispatch, briefly acknowledge and end your turn instead of polling. Direct tasks notify you on completion; assigned reports send success to their leader for synthesis. Failures and explicit @master requests can still reach you directly.",
 		],
 		parameters: SubagentParams,
 
@@ -1405,7 +1478,8 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 				params = { ...params, tasks: members.map(agent => ({ agent: agent.name, task: spec.topic })) };
 			}
 			const worker = params.resume ? current.sessions.get(params.resume) : undefined;
-			const checkpoint = params.resume ? checkpoints.peek(params.resume) : undefined;
+			const archived = params.resume ? current.archive?.peek(params.resume) : undefined;
+			const checkpoint = params.resume ? archived?.checkpoint ?? checkpoints.peek(params.resume) : undefined;
 			const previous = worker ?? checkpoint;
 			if (params.resume !== undefined) {
 				const invalidResume = (text: string): AgentToolResult<SubagentDetails> => ({
@@ -1429,7 +1503,9 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 			const dispatchDefaults: DispatchDefaults = {
 				backend, registry: backend === "sdk" ? ctx.modelRegistry : undefined,
 				batch: backend === "sdk" ? { active: 0, limit: params.concurrency ?? current.maxConcurrency } : undefined,
-				worker, previous: checkpoint, save: (checkpoint) => generation === current.generation ? saveCheckpoint(checkpoint) : undefined,
+				worker, previous: checkpoint, ...(checkpoint && backend === "sdk" && params.resume && { reusedFrom: params.resume }),
+				archiveResume: !!archived,
+				save: (checkpoint) => generation === current.generation ? saveCheckpoint(checkpoint) : undefined,
 				model: previous?.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
 				thinkingLevel: previous ? previous.thinkingLevel : ctx.thinkingLevel,
 			};
@@ -1479,9 +1555,13 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 
 			const mode = hasChain ? "chain" : hasTasks ? "parallel" : "single";
 			const items = hasChain ? params.chain! : hasTasks ? params.tasks! :
-				[{ agent: params.agent!, task: params.task!, cwd: params.cwd, team: params.team, reuse: params.reuse }];
+				[{ agent: params.agent!, task: params.task!, name: params.name, cwd: params.cwd, team: params.team, reuse: params.reuse }];
 			let selected: ResolvedAgent[];
 			try {
+				if (!hasSingle && params.name !== undefined) throw new Error("Set name on each task or chain step.");
+				if (items.some(item => item.name !== undefined && (backend !== "sdk" || typeof item.name !== "string" || !item.name.trim() || item.name !== item.name.trim()))) {
+					throw new Error("name requires an SDK task and a non-empty name without surrounding whitespace.");
+				}
 				if (!hasSingle && params.reuse !== undefined) throw new Error("Set reuse on each task or chain step.");
 				for (const item of items) {
 					if (item.reuse !== undefined && (backend !== "sdk" || previous || item.team || !Value.Check(Reuse, item.reuse))) {
@@ -1524,7 +1604,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 			}
 
 			if (binding !== bindingVersion) return { content: [{ type: "text", text: "Canceled: session ended before dispatch." }], details: makeDetails(mode, true)([]) };
-			if (checkpoint && params.resume) {
+			if (checkpoint && params.resume && !archived) {
 				const claimed = checkpoints.get(params.resume);
 				if (!claimed) return { content: [{ type: "text", text: "Resume history was claimed by another session." }], details: makeDetails(mode, true)([]) };
 				dispatchDefaults.previous = claimed;
@@ -1553,8 +1633,13 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 					const task = typeof key === "number" ? key + 1 : key;
 					enqueueNotification(`Subagent ${id} ${n ? "#" + n : "task " + task}: ${message}`);
 				} : undefined;
-			const controls = backend === "sdk" ? items.map((_, index) => ({
+			const backgroundController = background ? new AbortController() : undefined;
+			const controls = backend === "sdk" ? items.map((item, index) => ({
 				id: randomUUID(),
+				background,
+				team: !!selected[index].team,
+				jobSignal: backgroundController?.signal,
+				...(item.name !== undefined && { member: item.name }),
 				controller: new AbortController(),
 				liveModel: panel ? undefined : { current: splitModel(selected[index].agent?.model ?? dispatchDefaults.model).model },
 				...(panel && {
@@ -1566,9 +1651,15 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 			})) : undefined;
 			const forMember = (taskId: string, key: number | string) => {
 				const notifyMaster = reporter(key);
+				const forwardMessage = (message: string) => {
+					if (generation !== current.generation) throw new Error("Master messaging is unavailable for this task.");
+					const n = tasksView.reference(id, key)?.n;
+					const task = typeof key === "number" ? key + 1 : key;
+					current.forwardTaskMessage(`Subagent ${id} ${n ? "#" + n : "task " + task}: ${message}`);
+				};
 				return {
 					notifyMaster,
-					messageTool: messageTool((args, requestId) => tasksView.sendMessage(args, requestId, taskId, notifyMaster), true),
+					messageTool: messageTool((args, requestId) => tasksView.sendMessage(args, requestId, taskId, forwardMessage), true),
 				};
 			};
 			const forTask = (index: number): DispatchDefaults => {
@@ -1582,6 +1673,8 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 					independent,
 					// Never match against another worker's expanded {previous} output.
 					reuseTask: items[index].task,
+					...((background || archived) && backend === "sdk" && !panel && !plan && ["worker", "scout"].includes(selected[index].agent?.name ?? "") &&
+						{ archiveTask: { job: id, index } }),
 					liveModel: controls?.[index].liveModel,
 					...(controls && !panel && (plan || background) && forMember(controls[index].id, index)),
 				};
@@ -1590,7 +1683,8 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 					runSingleAgent(undefined, { ...dispatchDefaults, team: seat, liveModel: seat.liveModel, ...forMember(seat.taskId, seat.taskId) }, { agent, cwd, available: [] },
 						agent.name, task, undefined, signal, partial => update(partial.details.results[0]), makeDetails("single")),
 					background ? (link, result) => {
-						if (generation !== current.generation) return;
+						// Successful static delegations already return their result to their direct caller.
+						if (result.status === "completed" || generation !== current.generation) return;
 						childNotifications.observeNested(id, link.id, link.name, link.agent, result);
 					} : undefined);
 				return { ...defaults, team };
@@ -1807,13 +1901,13 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 					if (handles.length) result.content.push({ type: "text", text: `resumeId by child index: ${handles.join(", ")}` });
 					return result;
 				} finally {
-					tasksView.finishForeground(id);
+					tasksView.finishForeground(id, !!archived);
 				}
 			}
 			if (!ctx.hasUI) return { content: [{ type: "text", text: "Background subagents require a UI-capable session; use foreground execution instead." }], details: makeDetails("single", true)([]) };
 			if (signal?.aborted) return { content: [{ type: "text", text: "Canceled before dispatch." }], details: makeDetails("single", true)([]) };
 			const job = {
-				controller: new AbortController(),
+				controller: backgroundController!,
 				status: "running" as JobStatus,
 				details: makeDetails(mode)(items.map((item, i) => createUnstartedResult(item.agent, item.task, hasChain ? i + 1 : undefined, "pending"))),
 				output: undefined as string | undefined,

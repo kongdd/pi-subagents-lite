@@ -1,6 +1,6 @@
 # pi-subagents-lite
 
-The main agent plans, delegates, and verifies. The built-in roles are `scout`, `worker`, and `reviewer`. User definitions in `~/.pi/agent/agents` (or `$PI_CODING_AGENT_DIR/agents`) override defaults with the same name. Descriptions refresh at session start; existing user files are never modified.
+The main agent plans, delegates, and verifies. The built-in roles are `leader`, `scout`, `worker`, and `reviewer`. User definitions in `~/.pi/agent/agents` (or `$PI_CODING_AGENT_DIR/agents`) override defaults with the same name. Descriptions refresh at session start; existing user files are never modified.
 
 When the `subagent` tool is active, the extension adds a rule to Pi’s default system prompt: delegate non-trivial coding tasks by default, handle simple questions and small edits directly, and honor requests not to delegate. No `AGENTS.md` changes are needed.
 
@@ -8,11 +8,11 @@ Use `/subagents off` to disable the subagent tools and their prompt rules for th
 
 ### SDK teams
 
-To let an agent delegate, provide a `team` on a new SDK task (also valid on each `tasks` item or `chain` step). The roster grants permission; it does not launch anyone until the manager calls its local `subagent` tool.
+Use `leader` to split work among subagents, verify their results, and return one answer. It can inspect files but delegates edits and test runs. Like any manager, it can only delegate to members assigned via `team` on a new SDK task (also valid on each `tasks` item or `chain` step). The roster grants permission; it does not launch anyone until the manager calls its local `subagent` tool.
 
 ```json
 {
-  "agent": "worker",
+  "agent": "leader",
   "task": "Delegate the analysis to hydro. Have hydro ask units to verify the units, then send the analysis to review.",
   "team": [
     { "agent": "worker", "name": "hydro" },
@@ -113,6 +113,8 @@ Replace the examples with exact registered model references. Credentials are che
 On a recognized quota error a background SDK worker holds its slot for up to 120 seconds and notifies the master. Changing its model continues the same task; timeout reports the error, and cancellation releases the slot. A transient 429 alone does not trigger this pause. No provider is selected automatically. Start a fresh Pi session when upgrading from a dispatcher that does not support live switching.
 
 ### Role defaults
+
+See the [model commands cheat sheet](docs/model-cheat-sheet.md) for AI tool calls and their TUI equivalents.
 
 Use `/subagents` to select a role, then its model and thinking level. Finish or cancel each edit to return to the role list. Press Esc there to save all completed edits and exit. The default `local` scope saves to `<cwd>/.pi/subagents.json`; `/subagents global` edits user defaults. Local overrides global. Reset removes only the selected override. Changes apply to new tasks.
 

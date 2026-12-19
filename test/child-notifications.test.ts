@@ -33,6 +33,40 @@ test("parallel completions are queued in completion order, even if first seen te
 	]);
 });
 
+test("completion tries the current Leader once, and falls back to Master only if not queued", () => {
+	const master: string[] = [];
+	const routes: [string, number, string][] = [];
+	const signals: [string, number, number][] = [];
+	let accepts = true;
+	const hook = createChildNotifications(text => master.push(text), undefined, undefined, {
+		routeCompletion(job, index, text) {
+			routes.push([job, index, text]);
+			return accepts;
+		},
+		signalCompletionToMaster(job, index) { signals.push([job, index, master.length]); },
+	});
+	const delivered = "Subagent transferred task 1 (scout): completed — Ready";
+	const fallback = "Subagent transferred task 2 (scout): completed — Ready";
+	expect(hook.observe("transferred", 0, child)).toBe(true);
+	accepts = false;
+	expect(hook.observe("transferred", 0, { ...child })).toBe(false);
+	expect(hook.observe("transferred", 1, child)).toBe(true);
+	accepts = true;
+	expect(hook.observe("transferred", 1, { ...child })).toBe(false);
+	for (const [index, status] of (["failed", "partial", "aborted"] as const).entries()) {
+		expect(hook.observe("errors", index, { ...child, status })).toBe(true);
+		expect(hook.observe("errors", index, { ...child, status })).toBe(false);
+	}
+	expect(routes).toEqual([["transferred", 0, delivered], ["transferred", 1, fallback]]);
+	expect(signals).toEqual([["transferred", 1, 1], ["errors", 0, 2], ["errors", 1, 3], ["errors", 2, 4]]);
+	expect(master).toEqual([
+		fallback,
+		"Subagent errors task 1 (scout): failed — Ready",
+		"Subagent errors task 2 (scout): partial — Ready",
+		"Subagent errors task 3 (scout): aborted — Ready",
+	]);
+});
+
 test("chain steps report before the next step and do not report pending or skipped steps", () => {
 	const lines: string[] = [];
 	const hook = createChildNotifications((text) => lines.push(text));
@@ -96,17 +130,17 @@ test("clearing a job releases only its keys; clearing the session releases all k
 	for (const id of ["a", "b"]) expect(hook.observe(id, 0, child)).toBe(true);
 });
 
-test("nested delegations report by row number and ignore duplicates", () => {
+test("nested failures report by row number and ignore duplicates", () => {
 	const lines: string[] = [];
 	const hook = createChildNotifications((text) => lines.push(text), undefined, (_, id) => id === "nested" ? { n: 3 } : undefined);
-	const result = { agent: "scout", status: "completed", summary: "Finding" } as const;
+	const result = { agent: "scout", status: "failed", errorMessage: "Could not start" } as const;
 	expect(hook.observeNested("job", "nested", "analysis", "worker", { ...result, status: "running" })).toBe(false);
 	expect(hook.observeNested("job", "nested", "analysis", "worker", result)).toBe(true);
 	expect(hook.observeNested("job", "nested", "analysis", "worker", result)).toBe(false);
 	expect(hook.observeNested("job", "unnumbered", "scout", "scout", result)).toBe(true);
 	expect(lines).toEqual([
-		"Subagent job #3 (analysis/worker): completed — Finding",
-		"Subagent job task (scout): completed — Finding",
+		"Subagent job #3 (analysis/worker): failed — Could not start",
+		"Subagent job task (scout): failed — Could not start",
 	]);
 	hook.clearJob("job");
 	expect(hook.observeNested("job", "nested", "analysis", "worker", result)).toBe(true);

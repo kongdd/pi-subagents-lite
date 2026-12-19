@@ -6,7 +6,11 @@ export type ChildProgress = {
 	backend?: "sdk";
 	id?: string;
 	parentId?: string;
+	transferred?: true;
+	transferable?: true;
+	acceptsTransfers?: true;
 	member?: string;
+	reusedFrom?: number | true;
 	n: number;
 	agent: string;
 	status: string;
@@ -25,7 +29,7 @@ export type ChildProgress = {
 
 export function createChildrenLabel(
 	exec: ExtensionAPI["exec"], terminal: string, snapshot: () => ChildProgress[],
-	handle?: Parameters<typeof startSdkControl>[2],
+	handle?: Parameters<typeof startSdkControl>[2], signals?: () => [number, number, number][], draft = false,
 ) {
 	let server: Promise<Awaited<ReturnType<typeof startSdkControl>> | undefined> | undefined;
 	let executor: typeof exec | undefined = exec;
@@ -53,13 +57,16 @@ export function createChildrenLabel(
 			if (!executor) return;
 			dirty = false;
 			const children = snapshot();
-			if (handle && !server && children.some(child => child.backend === "sdk")) {
+			if (handle && !server && (draft || children.some(child => child.backend === "sdk"))) {
 				server = startSdkControl(session, terminal, handle).catch(error => {
 					console.warn("SDK task controls unavailable:", error.message);
 					return undefined;
 				});
 			}
-			const value = children.length ? JSON.stringify({ session, children }) : "";
+			const events = signals?.() ?? [];
+			const value = draft || children.length ? JSON.stringify({
+				session, children, ...(draft && { draft }), ...(events.length && { signals: events }),
+			}) : "";
 			if (value === written) return;
 			writing = write(executor, value).then((ok) => {
 				// A failed command may have reached Herdr; don't deduplicate against it.

@@ -1,0 +1,287 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1176" viewBox="0 0 1600 1176" role="img" aria-labelledby="title desc">
+  <title id="title">主 Pi 的子代理管理：派工、复用与新招募</title>
+  <desc id="desc">主 Pi 用 subagent 派工。按候选复用，找不到就新开；指定 resumeId 续接，失效则报错；reuse: false 强制新开。普通 SDK 无论复用或新招募都新建会话，区别在于是否载入旧对话。可复用的检查点空闲 15 分钟后存入 SQLite，跨会话按需读取。新任务按项目、全局、角色模板、主 Pi 的顺序取模型；没有自动模型排名，也不会在额度耗尽时自动换模。</desc>
+
+  <defs>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 9 5 L 0 9 Z" fill="#006d68"/>
+    </marker>
+  </defs>
+
+  <!-- 背景 -->
+  <rect x="0" y="0" width="1600" height="1176" fill="#ffffff"/>
+
+  <!-- 页眉 -->
+  <g font-family="PingFang SC, Helvetica Neue, Noto Sans CJK SC, sans-serif" fill="#163641">
+    <text x="44" y="56" font-size="26" font-weight="700">主 Pi 的子代理管理：派工、复用与新招募</text>
+    <text x="44" y="84" font-size="13" fill="#4a626e">AI 军团 · 当前实现与验证边界　｜　Herdr-GitUI × pi-subagents-lite</text>
+    <line x1="44" y1="104" x2="1556" y2="104" stroke="#ccdbdf" stroke-width="1"/>
+  </g>
+
+  <!-- 图例 -->
+  <g font-family="PingFang SC, Helvetica Neue, Noto Sans CJK SC, sans-serif">
+    <rect x="1094" y="28" width="462" height="56" rx="10" fill="#f8fbfb" stroke="#ccdbdf" stroke-width="1"/>
+    <line x1="1112" y1="56" x2="1158" y2="56" stroke="#006d68" stroke-width="2.2" stroke-linecap="round"/>
+    <text x="1168" y="60.5" font-size="12.5" fill="#163641">已实现</text>
+    <line x1="1278" y1="56" x2="1324" y2="56" stroke="#b26a00" stroke-width="2.2" stroke-dasharray="6 4" stroke-linecap="round"/>
+    <text x="1334" y="60.5" font-size="12.5" fill="#925000">待联调验证</text>
+  </g>
+
+  <!-- 用户 / Herdr-GitUI -->
+  <g font-family="PingFang SC, Helvetica Neue, Noto Sans CJK SC, sans-serif">
+    <rect x="44" y="248" width="165" height="264" rx="12" fill="#edf6f5" stroke="#006d68" stroke-width="1.4"/>
+    <text x="60" y="280" font-size="16" font-weight="700" fill="#163641">用户</text>
+    <text x="60" y="301" font-size="11.5" fill="#4a626e">Herdr-GitUI · 命令行</text>
+    <line x1="60" y1="312" x2="193" y2="312" stroke="#ccdbdf" stroke-width="1"/>
+
+    <text x="60" y="336" font-size="11.5" fill="#163641">查看任务与实时对话</text>
+    <text x="60" y="358" font-size="11.5" fill="#163641"><tspan font-family="Menlo, monospace" font-size="11" fill="#006d68">/tasks</tspan><tspan> 查进度、追加</tspan></text>
+    <text x="60" y="380" font-size="11.5" fill="#163641"><tspan font-family="Menlo, monospace" font-size="11" fill="#006d68">/killagents</tspan><tspan> 取消</tspan></text>
+    <text x="60" y="402" font-size="11.5" fill="#163641"><tspan font-family="Menlo, monospace" font-size="11" fill="#006d68">/taskmodel</tspan><tspan> 换模</tspan></text>
+
+    <rect x="56" y="430" width="141" height="48" rx="8" fill="#ffffff" stroke="#ccdbdf" stroke-width="1.2"/>
+    <text x="126.5" y="459" text-anchor="middle" font-size="11.5" fill="#163641">查看任务结果</text>
+  </g>
+
+  <!-- 用户与主 Pi 之间：指令 / 回报 -->
+  <g stroke="#006d68" stroke-width="1.6" fill="none" stroke-linecap="round">
+    <line x1="209" y1="340" x2="244" y2="340" marker-end="url(#arrow-teal)"/>
+    <line x1="247" y1="376" x2="212" y2="376" marker-end="url(#arrow-teal)"/>
+  </g>
+  <g font-family="PingFang SC, Helvetica Neue, Noto Sans CJK SC, sans-serif" font-size="10.5" fill="#006d68" text-anchor="middle">
+    <text x="228" y="329">指令</text>
+    <text x="228" y="395">回报</text>
+  </g>
+
+  <!-- 主 Pi · Master -->
+  <g font-family="PingFang SC, Helvetica Neue, Noto Sans CJK SC, sans-serif">
+    <rect x="247" y="190" width="225" height="340" rx="12" fill="#ffffff" stroke="#006d68" stroke-width="1.6"/>
+    <text x="265" y="224" font-size="17" font-weight="700" fill="#163641">主 Pi · Master</text>
+    <text x="265" y="246" font-size="11.5" fill="#4a626e">主模型工具 · 已注册</text>
+    <line x1="265" y1="258" x2="454" y2="258" stroke="#ccdbdf" stroke-width="1"/>
+
+    <g font-family="Menlo, monospace" font-size="11.3" fill="#006d68">
+      <text x="265" y="281">subagent</text>
+      <text x="265" y="304">subagent_status</text>
+      <text x="265" y="327">subagent_model</text>
+      <text x="265" y="350">subagent_changeModel</text>
+      <text x="265" y="373">subagent_cancel</text>
+      <text x="265" y="396">subagent_steer</text>
+      <text x="265" y="419">subagent_interrupt</text>
+      <text x="265" y="442">subagent_pause</text>
+      <text x="265" y="465">subagent_continue</text>
+      <text x="265" y="488">subagent_sendMessage</text>
+    </g>
+    <g text-anchor="end" font-size="11.5" fill="#163641">
+      <text x="454" y="281">派工、续接</text>
+      <text x="454" y="304">管理作业</text>
+      <text x="454" y="327">查模型</text>
+      <text x="454" y="350">换模</text>
+      <text x="454" y="373">取消</text>
+      <text x="454" y="396">追加</text>
+      <text x="454" y="419">打断</text>
+      <text x="454" y="442">暂停</text>
+      <text x="454" y="465">继续</text>
+      <text x="454" y="488">定向通信</text>
+    </g>
+    <text x="265" y="514" font-size="11" fill="#4a626e">逐项接收完成、失败、告警与求助</text>
+  </g>
+
+  <!-- 主 Pi → 派工选择 -->
+  <g stroke="#006d68" stroke-width="1.8" fill="none" stroke-linecap="round">
+    <line x1="472" y1="255" x2="509" y2="255" marker-end="url(#arrow-teal)"/>
+  </g>
+  <text x="491" y="244" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, sans-serif" font-size="10.5" fill="#006d68">派工</text>
+
+  <!-- 普通 SDK 派工：三种请求、两种执行结果 -->
+  <g font-family="PingFang SC, Helvetica Neue, Noto Sans CJK SC, sans-serif" fill="#163641">
+    <rect x="512" y="118" width="410" height="282" rx="12" fill="#f8fbfb" stroke="#006d68" stroke-width="1.5"/>
+    <text x="528" y="146" font-size="16" font-weight="700">派工时，是否继承旧对话？</text>
+    <text x="906" y="146" text-anchor="end" font-family="Menlo, monospace" font-size="12" fill="#006d68">subagent</text>
+
+    <rect x="528" y="160" width="378" height="68" rx="8" fill="#edf6f5"/>
+    <rect x="528" y="236" width="378" height="68" rx="8" fill="#edf6f5"/>
+    <rect x="528" y="312" width="378" height="68" rx="8" fill="#edf6f5"/>
+    <g font-size="14" font-weight="700">
+      <text x="542" y="185">① 从候选中选</text>
+      <text x="542" y="261">② 指定续接</text>
+      <text x="542" y="337">③ 强制新招募</text>
+    </g>
+    <g text-anchor="end" font-family="Menlo, monospace" font-size="11.5" fill="#006d68">
+      <text x="892" y="185">reuse: "auto" / ["id1", "id2"]</text>
+      <text x="892" y="261">resume: "&lt;resumeId&gt;"</text>
+      <text x="892" y="337">reuse: false</text>
+    </g>
+    <g font-size="12.5">
+      <text x="542" y="209">选中则恢复旧对话，没有可用候选就新开。</text>
+      <text x="542" y="285">只续接这一项；凭据失效就报错，不新开。</text>
+      <text x="542" y="361">不查候选，从空白历史启动。</text>
+    </g>
+  </g>
+
+  <!-- 方式 ① 的匹配规则，不是独立的派工入口 -->
+  <g font-family="PingFang SC, Helvetica Neue, Noto Sans CJK SC, sans-serif" fill="#163641">
+    <rect x="512" y="425" width="410" height="180" rx="12" fill="#f8fbfb" stroke="#ccdbdf" stroke-width="1.2"/>
+    <text x="528" y="453" font-size="14" font-weight="700" fill="#006d68">① 候选怎么选？</text>
+    <text x="906" y="453" text-anchor="end" font-family="Menlo, monospace" font-size="12" fill="#006d68">selectMember()</text>
+    <g font-size="12.5">
+      <text x="528" y="480">范围　同目录、同角色配置、可复用的已完成检查点</text>
+      <text x="528" y="504">自动　按共同文件路径和代码符号数排序，至少匹配一项</text>
+      <text x="528" y="528">名单　匹配数优先，允许零匹配，同分按名单顺序</text>
+      <text x="528" y="552">省略　普通 SDK worker、scout 默认自动匹配</text>
+      <text x="528" y="576">例外　独立复核不默认匹配；编队、讨论不按候选复用</text>
+    </g>
+  </g>
+
+  <!-- 派工选择 → SDK 并发池 -->
+  <g stroke="#006d68" stroke-width="1.8" fill="none" stroke-linecap="round">
+    <line x1="922" y1="255" x2="961" y2="255" marker-end="url(#arrow-teal)"/>
+  </g>
+  <text x="942" y="244" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, sans-serif" font-size="10.5" fill="#006d68">提交</text>
+
+  <!-- SDK 共享并发池 -->
+  <g font-family="PingFang SC, Helvetica Neue, Noto Sans CJK SC, sans-serif">
+    <rect x="964" y="140" width="254" height="170" rx="12" fill="#f2f9f8" stroke="#006d68" stroke-width="1.5"/>
+    <text x="982" y="170" font-size="15" font-weight="700" fill="#163641">SDK 共享并发池</text>
+    <text x="982" y="196" font-size="11.5" fill="#163641">同一主 Pi 的批次共享上限</text>
+    <text x="982" y="218" font-size="11.5" fill="#163641">满额排队，不拆批绕过</text>
+    <text x="982" y="240" font-size="11.5" fill="#163641">负责人等待时不排队</text>
+    <text x="982" y="262" font-size="11.5" fill="#163641">共享主进程模型运行时</text>
+    <text x="982" y="288" font-size="10.5" fill="#4a626e">候选匹配在取得名额后进行</text>
+  </g>
+
+  <!-- 并发池 → 独立会话 -->
+  <g stroke="#006d68" stroke-width="1.8" fill="none" stroke-linecap="round">
+    <line x1="1091" y1="310" x2="1091" y2="347" marker-end="url(#arrow-teal)"/>
+  </g>
+  <text x="1100" y="334" font-family="PingFang SC, Helvetica Neue, sans-serif" font-size="11" fill="#006d68">获得名额</text>
+
+  <!-- SDK：复用的是历史，不是运行中的会话 -->
+  <g font-family="PingFang SC, Helvetica Neue, Noto Sans CJK SC, sans-serif">
+    <rect x="964" y="350" width="254" height="210" rx="12" fill="#ffffff" stroke="#006d68" stroke-width="1.5"/>
+    <text x="982" y="380" font-size="15" font-weight="700" fill="#163641">每次都建独立 SDK 会话</text>
+    <text x="982" y="406" font-family="Menlo, monospace" font-size="11.5" fill="#006d68">createAgentSession()</text>
+    <text x="982" y="432" font-size="12" fill="#163641">复用旧成员：载入旧对话</text>
+    <text x="982" y="456" font-size="12" fill="#163641">新招募：不载入旧对话</text>
+    <line x1="982" y1="474" x2="1200" y2="474" stroke="#ccdbdf" stroke-width="1"/>
+    <text x="982" y="502" font-family="Menlo, monospace" font-size="11.5" fill="#006d68">session.dispose()</text>
+    <text x="982" y="530" font-size="11.5" fill="#4a626e">任务结束即释放会话</text>
+  </g>
+
+  <!-- 会话 → 回报 -->
+  <g stroke="#006d68" stroke-width="1.8" fill="none" stroke-linecap="round">
+    <line x1="1218" y1="430" x2="1253" y2="430" marker-end="url(#arrow-teal)"/>
+  </g>
+  <text x="1236" y="419" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, sans-serif" font-size="10.5" fill="#006d68">结束</text>
+
+  <!-- 回报 · 回收 · 验收 -->
+  <g font-family="PingFang SC, Helvetica Neue, Noto Sans CJK SC, sans-serif">
+    <rect x="1256" y="190" width="300" height="370" rx="12" fill="#ffffff" stroke="#006d68" stroke-width="1.5"/>
+    <text x="1274" y="222" font-size="15" font-weight="700" fill="#163641">回报 · 回收</text>
+    <rect x="1474" y="204" width="54" height="20" rx="10" fill="#006d68"/>
+    <text x="1501" y="218" text-anchor="middle" font-size="10.5" fill="#ffffff">已实现</text>
+
+    <text x="1274" y="256" font-size="11.5" fill="#163641">完成 / 失败主动回报主 Pi</text>
+    <text x="1274" y="278" font-size="11.5" fill="#163641">保留有效检查点，供续接</text>
+    <text x="1274" y="300" font-size="11.5" fill="#163641">释放会话与并发名额</text>
+    <text x="1274" y="322" font-size="11.5" fill="#163641">记录最近回复与上下文用量</text>
+
+    <!-- 派工结果中的复用凭据 -->
+    <rect x="1270" y="350" width="272" height="190" rx="10" fill="#f8fbfb" stroke="#ccdbdf" stroke-width="1.2"/>
+    <text x="1284" y="378" font-size="13" font-weight="700" fill="#006d68">结果里怎么看复用？</text>
+    <g font-family="Menlo, monospace" font-size="11.5" fill="#006d68">
+      <text x="1284" y="404">reusedFrom</text>
+      <text x="1284" y="448">resumeId</text>
+    </g>
+    <g font-size="11.5" fill="#163641">
+      <text x="1284" y="424">按候选复用时，记录旧检查点的凭据</text>
+      <text x="1284" y="468">当前任务的续接凭据，不是侧栏任务号</text>
+    </g>
+    <rect x="1284" y="487" width="244" height="36" rx="7" fill="#fdf4e6" stroke="#b26a00" stroke-dasharray="5 4"/>
+    <text x="1406" y="509" text-anchor="middle" font-size="11" fill="#925000">待实机验证：Pi 重启后读取检查点</text>
+  </g>
+
+  <!-- 回报 → 主 Pi（实线，主动回报与检查点） -->
+  <path d="M 1406 560 V 646 Q 1406 660 1392 660 H 374 Q 360 660 360 646 V 530"
+        fill="none" stroke="#006d68" stroke-width="1.8" stroke-linecap="round" marker-end="url(#arrow-teal)"/>
+  <text x="850" y="650" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, sans-serif" font-size="12" fill="#006d68"><tspan font-weight="700">完成 / 失败主动回报主 Pi</tspan><tspan>　·　保留检查点供续接</tspan></text>
+
+  <!-- 任务结束后，检查点独立于 SDK 会话保留。 -->
+  <g font-family="PingFang SC, Helvetica Neue, Noto Sans CJK SC, sans-serif">
+    <rect x="44" y="696" width="1512" height="194" rx="12" fill="#edf6f5" stroke="#006d68" stroke-width="1.6"/>
+    <text x="64" y="725" font-size="16" font-weight="700" fill="#006d68">任务结束后，旧对话存在哪里？</text>
+    <text x="1536" y="725" text-anchor="end" font-size="13" fill="#006d68">仅适用于可复用的普通 SDK 检查点</text>
+
+    <g fill="#ffffff" stroke="#ccdbdf">
+      <rect x="64" y="742" width="288" height="100" rx="9"/>
+      <rect x="504" y="742" width="332" height="100" rx="9"/>
+      <rect x="974" y="742" width="276" height="100" rx="9"/>
+      <rect x="1328" y="742" width="208" height="100" rx="9"/>
+    </g>
+    <g fill="none" stroke="#006d68" stroke-width="1.6" marker-end="url(#arrow-teal)">
+      <path d="M352 792 H502"/>
+      <path d="M836 792 H972"/>
+      <path d="M1250 792 H1326"/>
+    </g>
+    <g fill="#006d68" font-size="12" text-anchor="middle">
+      <text x="428" y="781">空闲满 15 分钟</text>
+      <text x="905" y="781">再次复用 / 续接</text>
+    </g>
+    <g fill="#163641" font-size="15" font-weight="700">
+      <text x="80" y="770">任务完成 · 保存检查点</text>
+      <text x="520" y="770">脱水 · 转存到 SQLite</text>
+      <text x="990" y="770">按需读取检查点</text>
+      <text x="1344" y="770">执行新任务</text>
+    </g>
+    <g fill="#163641" font-size="13">
+      <text x="80" y="798">立即释放 SDK 会话和并发名额</text>
+      <text x="80" y="822">检查点留在内存，可立即复用</text>
+      <text x="520" y="798">只转存检查点，不保留会话</text>
+      <text x="520" y="822">写入失败则留在内存</text>
+      <text x="990" y="798">主 Pi 重启后不恢复旧作业</text>
+      <text x="990" y="822">同项目可按需读取已落盘记录</text>
+      <text x="1344" y="798">在新会话里载入旧对话</text>
+    </g>
+    <text x="64" y="872" font-size="13" fill="#006d68"><tspan font-weight="700">已实现 · 内部监控 </tspan><tspan font-family="Menlo, monospace">supervise()</tspan><tspan font-family="PingFang SC, Helvetica Neue, Noto Sans CJK SC, sans-serif">　后台 SDK 连续 5 分钟无进展时通知主 Pi。侧栏超过 15 分钟无活动标记 Dead；右键 Close Subagents Dead 手动清理，不自动关闭。</tspan></text>
+  </g>
+
+  <!-- 模型选择：配置优先级、选型建议与在途换模 -->
+  <g font-family="PingFang SC, Helvetica Neue, Noto Sans CJK SC, sans-serif" fill="#163641">
+    <rect x="44" y="908" width="1512" height="208" rx="12" fill="#f8fbfb" stroke="#ccdbdf" stroke-width="1.2"/>
+    <text x="64" y="939" font-size="16" font-weight="700" fill="#006d68">模型怎么选？</text>
+    <text x="1536" y="939" text-anchor="end" font-size="12.5" fill="#4a626e">挑旧成员只看历史是否相关，不比较模型强弱，也不给历史成果打分</text>
+
+    <g fill="#ffffff" stroke="#ccdbdf">
+      <rect x="64" y="952" width="480" height="144" rx="9"/>
+      <rect x="560" y="952" width="480" height="144" rx="9"/>
+      <rect x="1056" y="952" width="480" height="144" rx="9"/>
+    </g>
+    <g font-size="14" font-weight="700">
+      <text x="80" y="977">派工时 · 实际采用哪个模型</text>
+      <text x="576" y="977">配置时 · 怎样选适合的模型</text>
+      <text x="1072" y="977">执行中 · 额度耗尽怎样换</text>
+    </g>
+    <g font-size="12.5">
+      <text x="80" y="1001">新任务按角色取值：项目设置 → 全局设置 → 角色模板 → 主 Pi。</text>
+      <text x="80" y="1025">用 /subagents 改项目默认值；加 global 改全局默认值。</text>
+      <text x="80" y="1049">指定 resume 沿用原模型；自动复用旧对话仍按新任务配置选模型。</text>
+      <text x="80" y="1073">角色默认值只影响新派工，不改变在途任务。</text>
+
+      <text x="576" y="1001">先排除未获数据授权、工具能力或上下文容量不够的模型。</text>
+      <text x="576" y="1025">Scout 重速度；Worker 重工具调用与测试通过率。</text>
+      <text x="576" y="1049">Reviewer 重缺陷检出与误报；高风险任务优先保证质量。</text>
+      <text x="576" y="1073">用同一组代表任务比较质量、总耗时和费用，计入返工。</text>
+
+      <text x="1072" y="1001">后台 SDK 保留名额，最多等 120 秒；不会自动选择备选。</text>
+      <text x="1072" y="1025">优先选有可用额度、获准接收完整任务上下文的模型。</text>
+      <text x="1072" y="1049">用 /taskmodel N provider/model，或调用 subagent_changeModel。</text>
+      <text x="1072" y="1073">核验模型名与凭据后，下次请求在原会话换模；不改角色默认值。</text>
+    </g>
+  </g>
+
+  <!-- 页脚 -->
+  <g font-family="PingFang SC, Helvetica Neue, Noto Sans CJK SC, sans-serif">
+    <text x="44" y="1144" font-size="12" fill="#4a626e">核查依据：src/index.ts、src/agents/agents.ts、src/sdk/member-pool.ts、src/sdk/live-model.ts、docs/subagents.typ。</text>
+  </g>
+</svg>

@@ -61,6 +61,35 @@ test("default reuse matches relevant history; false forces a fresh task", async 
 	} finally { await f.close(); }
 });
 
+test("SDK label follows automatic and explicit reuse to the session root without private IDs", async () => {
+	const f = await fixture(2);
+	try {
+		f.fake.setResponses(Array.from({ length: 3 }, () => fauxAssistantMessage("done")));
+		const run = async (args: object) => {
+			const job = await f.run(args);
+			const id = job.content[0].text.split(": ")[1];
+			await until(async () => (await f.status(id)).status === "completed");
+			return { id, result: (await f.status(id, 0)) };
+		};
+		const first = await run({ agent: "worker", task: "检查 menu.js" });
+		const second = await run({ agent: "worker", task: "修改 menu.js" });
+		expect(second.result.reusedFrom).toBe(first.result.resumeId);
+		// The original task remains queryable after reuse.
+		expect((await f.status(first.id, 0)).status).toBe("completed");
+		const third = await run({ resume: second.result.resumeId, task: "继续" });
+		expect(third.result.reusedFrom).toBe(second.result.resumeId);
+		const rows = await until(() => {
+			const children = f.labels.at(-1)?.children;
+			return children?.length === 3 && children.every((row: any) => row.status === "completed") && children;
+		});
+		expect(rows.map((row: any) => row.reusedFrom)).toEqual([undefined, 1, 1]);
+		const labels = JSON.stringify(f.labels);
+		for (const secret of [first.result.resumeId, second.result.resumeId, third.result.resumeId, f.root]) {
+			expect(labels).not.toContain(secret);
+		}
+	} finally { await f.close(); }
+});
+
 test("rejected project-agent resume leaves its checkpoint available", async () => {
 	const f = await fixture(2);
 	try {

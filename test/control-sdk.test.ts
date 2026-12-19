@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, lstat } from "node:fs/promises";
-import { createConnection } from "node:net";
+import { once } from "node:events";
+import { chmod, lstat, mkdir, rm } from "node:fs/promises";
+import { createConnection, createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { inboxes } from "../src/sdk/instructions.ts";
 import { startSdkControl } from "../src/sdk/sdk-control.mjs";
 import { createTasksView } from "../src/view/tasks-view.ts";
 
@@ -30,14 +32,14 @@ const sendRaw = (path: string, data: string) => new Promise<void>(resolve => {
 	socket.write(data + "\n");
 });
 
-test("status reports the effective model and public text, Bash previews but not other arguments, results or thinking", async () => {
+test("status reports the effective model and bounded tool previews, but not results or thinking", async () => {
 	const session = randomUUID();
 	const history: any[] = [
 		{ role: "system", content: "private system prompt" },
 		{ role: "user", content: "检查\n文件" },
 		{ role: "assistant", provider: "local", model: "actual", content: [
 			{ type: "thinking", thinking: "private thoughts" }, { type: "text", text: "开始检查" },
-			{ type: "toolCall", name: "read", id: "private1", arguments: { path: "private path" } },
+			{ type: "toolCall", name: "read", id: "private1", arguments: { path: "src/main.js" } },
 			{ type: "toolCall", name: "bash", id: "private2", arguments: { command: "git status\npwd", env: "private env" } },
 		] },
 		{ role: "toolResult", toolCallId: "private2", isError: true, content: "private error" },
@@ -51,7 +53,7 @@ test("status reports the effective model and public text, Bash previews but not 
 		expect(JSON.parse(stdout)).toMatchObject({
 			model: "local/actual", toolCount: 3, chatCount: 2,
 			tools: [
-				{ turn: 1, name: "read", status: "done" },
+				{ turn: 1, name: "read", args: 'path="src/main.js"', status: "done" },
 				{ turn: 1, name: "bash", command: "git status\npwd", status: "failed" },
 				{ turn: 2, name: "edit", status: "running" },
 			],
@@ -65,6 +67,38 @@ test("status reports the effective model and public text, Bash previews but not 
 	} finally {
 		await control.close();
 	}
+});
+
+test("status exposes distinct bounded navigation arguments and suppresses sensitive fields", async () => {
+	const session = randomUUID();
+	const calls = [
+		["ls", { path: "src" }], ["ls", { path: "test" }],
+		["find", { pattern: "*.js", path: "src" }], ["find", { pattern: "*.ts", path: "test" }],
+		["read", { path: "src/a.js", offset: 5, limit: 20 }],
+		["grep", { pattern: "hello", path: "src", glob: "*.js", ignoreCase: true, limit: 4 }],
+		["bash", { command: "git status\npwd" }], ["read", {}],
+		["grep", { pattern: "password=MY_SECRET", path: "src", content: "BODY_PRIVATE" }],
+		["read", { path: "a".repeat(5000), content: "BODY_PRIVATE" }],
+		["bash", { command: "export TOKEN=MY_SECRET" }],
+	];
+	const history = [{ role: "assistant", content: calls.map(([name, args], i) => ({
+		type: "toolCall", name, id: String(i), arguments: args,
+	})) }];
+	const control = await startSdkControl(session, parent, () => ({ status: "running", history }));
+	try {
+		const { stdout } = await run("status", session, child, parent);
+		const tools = JSON.parse(stdout).tools;
+		expect(tools.map((t: any) => t.args)).toEqual([
+			'path="src"', 'path="test"', 'pattern="*.js" path="src"', 'pattern="*.ts" path="test"',
+			'path="src/a.js" offset=5 limit=20', 'pattern="hello" path="src" glob="*.js" ignoreCase=true limit=4',
+			undefined, undefined, 'path="src"', expect.any(String), undefined,
+		]);
+		expect(tools[6].command).toBe("git status\npwd");
+		expect(tools[10].command).toBeUndefined();
+		expect(Buffer.byteLength(tools[9].args)).toBeLessThanOrEqual(270);
+		expect(stdout).not.toContain("MY_SECRET");
+		expect(stdout).not.toContain("BODY_PRIVATE");
+	} finally { await control.close(); }
 });
 
 test("status and cancel only reach the requested parent, session and child", async () => {
@@ -133,6 +167,93 @@ test("invalid frames and expired sessions do not dispatch operations", async () 
 		expect(failure.code).toBe(1);
 		expect(failure.stderr).not.toContain("private");
 		expect(calls).toBe(1);
+	} finally {
+		await control.close();
+	}
+});
+
+test("transfer enforces the same exact payload at the CLI and socket server", async () => {
+	const session = randomUUID();
+	const requests: unknown[] = [];
+	const control = await startSdkControl(session, parent, request => {
+		requests.push(request);
+		return { status: "running", ok: true, target: 2, leader: null, private: "hidden" };
+	});
+	try {
+		const path = socketDir(session) + "/control";
+		const args = ["transfer", session, child, parent];
+		const payload = { leaderId: null, expectedParentId: "manager_1" };
+		for (const invalid of [
+			null, [], "manager_1", {}, { leaderId: null }, { expectedParentId: null },
+			{ ...payload, text: "unexpected" }, { ...payload, leaderId: 1 }, { ...payload, expectedParentId: 1 },
+			{ ...payload, leaderId: "" }, { ...payload, leaderId: "a".repeat(101) },
+			{ ...payload, expectedParentId: "bad id" }, { ...payload, expectedParentId: "../manager" },
+		]) {
+			await expect(run(...args, JSON.stringify(invalid))).rejects.toThrow();
+			await sendRaw(path, JSON.stringify([...args, invalid]));
+		}
+		for (const frame of [
+			args, [...args, payload, "extra"], ["transfer", "other", child, parent, payload],
+			["transfer", session, child, "t77", payload], ["transfer", session, "../task", parent, payload],
+		]) await sendRaw(path, JSON.stringify(frame));
+		await expect(run(...args)).rejects.toThrow();
+		await expect(run(...args, JSON.stringify(payload), "extra")).rejects.toThrow();
+		expect(requests).toEqual([]);
+		expect(JSON.parse((await run(...args, JSON.stringify(payload))).stdout))
+			.toEqual({ id: child, status: "running", ok: true, target: 2, leader: null });
+		expect(requests).toEqual([{ action: "transfer", id: child, payload }]);
+	} finally {
+		await control.close();
+	}
+});
+
+test("the transfer CLI never falls back on an old server or accepts a status-only reply", async () => {
+	const session = randomUUID();
+	const dir = socketDir(session);
+	const path = dir + "/control";
+	const actions: unknown[] = [];
+	let statusOnly = false;
+	const server = createServer(socket => {
+		let text = "";
+		socket.setEncoding("utf8");
+		socket.on("data", chunk => {
+			text += chunk;
+			if (!text.endsWith("\n")) return;
+			const [action, , id] = JSON.parse(text);
+			actions.push(action);
+			if (action === "status" || statusOnly) socket.end(JSON.stringify({ id, status: "running" }) + "\n");
+			else socket.destroy();
+		});
+	});
+	await mkdir(dir, { mode: 0o700 });
+	try {
+		server.listen(path);
+		await once(server, "listening");
+		await chmod(path, 0o600);
+		const args = ["transfer", session, child, parent, '{"leaderId":null,"expectedParentId":"manager"}'];
+		expect(JSON.parse((await run("status", session, child, parent)).stdout)).toEqual({ id: child, status: "running" });
+		await expect(run(...args)).rejects.toMatchObject({ code: 1, stdout: "" });
+		statusOnly = true;
+		await expect(run(...args)).rejects.toMatchObject({ code: 1, stdout: "" });
+		expect(actions).toEqual(["status", "transfer", "transfer"]);
+	} finally {
+		if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("transfer replies require an explicit acknowledgement with both task numbers", async () => {
+	const session = randomUUID();
+	let reply: { status: string; ok?: boolean; target?: number; leader?: number | null; error?: string };
+	const control = await startSdkControl(session, parent, () => reply);
+	const request = async () => JSON.parse((await run("transfer", session, child, parent, '{"leaderId":"manager","expectedParentId":null}')).stdout);
+	try {
+		for (const data of [{}, { ok: true }, { ok: true, target: 2 }, { ok: true, target: 2, leader: 0 }]) {
+			reply = { status: "running", ...data };
+			expect(await request()).toEqual({ id: child, status: "running", error: "Invalid transfer reply" });
+		}
+		reply = { status: "running", ok: true, target: 2, leader: 1, error: "\x1b[31mParent changed\x1b[0m" };
+		expect(await request()).toEqual({ id: child, status: "running", error: "Parent changed" });
 	} finally {
 		await control.close();
 	}
@@ -246,6 +367,54 @@ test("room replies validate snapshots and fail safely when oversized", async () 
 	}
 });
 
+test("transfer compares the current parent over the real tasks-view socket", async () => {
+	const preserved = { HC_TERMINAL_ID: process.env.HC_TERMINAL_ID, PI_LITE_WORKER: process.env.PI_LITE_WORKER };
+	process.env.HC_TERMINAL_ID = "t6";
+	delete process.env.PI_LITE_WORKER;
+	const writes: string[] = [];
+	const view = createTasksView();
+	view.attach({ async exec(_command: string, args: string[]) {
+		writes.push(args[2].slice("gitui.children=".length));
+		return { code: 0 };
+	} } as any, { mode: "tui" });
+	const usage = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const ids = ["manager_1", "manager_2", "report", "seat"];
+	const tasks = ["leader", "leader", "worker", "seat"].map(agent => ({ agent, task: "test", status: "running", messages: [], usage }));
+	for (const leader of tasks.slice(0, 2)) inboxes.set(leader, async () => true);
+	let discussionCalls = 0;
+	const controls = ids.map(id => ({ id, member: id, background: true, controller: new AbortController(), ...(id === "seat" && {
+		room: "room_1", seat: 0, discussion: () => { discussionCalls++; return { ok: true }; },
+	}) }));
+	try {
+		view.update("batch", tasks, controls);
+		await until(() => writes.length > 0);
+		const { session } = JSON.parse(writes.at(-1)!);
+		const path = socketDir(session, "t6") + "/control";
+		await until(async () => { try { return (await lstat(path)).isSocket(); } catch { return false; } });
+		const request = async (leaderId: string | null, expectedParentId: string | null, id = "report") =>
+			JSON.parse((await run("transfer", session, id, "t6", JSON.stringify({ leaderId, expectedParentId }))).stdout);
+		const status = async () => JSON.parse((await run("status", session, "report", "t6")).stdout);
+		const success = { id: "report", status: "running", ok: true, target: 3 };
+		const failure = { id: "report", status: "running", error: expect.any(String) };
+		expect(await request("manager_1", null)).toEqual({ ...success, leader: 1 });
+		expect(await request("manager_2", null)).toEqual(failure);
+		expect((await status()).parentId).toBe("manager_1");
+		expect(await request("manager_2", "manager_1")).toEqual({ ...success, leader: 2 });
+		expect(await request(null, "manager_1")).toEqual(failure);
+		expect((await status()).parentId).toBe("manager_2");
+		expect(await request(null, "manager_2")).toEqual({ ...success, leader: null });
+		expect((await status()).parentId).toBeUndefined();
+		await expect(request("manager_1", null, "missing")).rejects.toThrow();
+		expect(await request("manager_1", null, "seat")).toEqual({ ...failure, id: "seat" });
+		expect(discussionCalls).toBe(0);
+	} finally {
+		await view.clear();
+		for (const [key, value] of Object.entries(preserved)) {
+			if (value === undefined) delete process.env[key]; else process.env[key] = value;
+		}
+	}
+});
+
 test("cancel-dead rechecks activity, protected states and descendants at the core", async () => {
 	const previous = process.env.HC_TERMINAL_ID;
 	const worker = process.env.PI_LITE_WORKER;
@@ -348,6 +517,70 @@ test("discussion seats publish identifiers and serve only their own room over th
 		for (const [key, value] of Object.entries(preserved)) {
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
+		}
+	}
+});
+
+
+test("a fresh master session accepts only an empty-editor Swarm draft through its socket", async () => {
+	const preserved = { HC_TERMINAL_ID: process.env.HC_TERMINAL_ID, PI_LITE_WORKER: process.env.PI_LITE_WORKER };
+	process.env.HC_TERMINAL_ID = "t7";
+	delete process.env.PI_LITE_WORKER;
+	const writes: string[] = [];
+	const sent: unknown[] = [];
+	const editorWrites: string[] = [];
+	let editor = "";
+	const ui = {
+		getEditorText: () => editor,
+		setEditorText: (text: string) => { editorWrites.push(text); editor = text; },
+	};
+	const view = createTasksView();
+	const pi = {
+		async exec(_command: string, args: string[]) {
+			writes.push(args[2].slice("gitui.children=".length));
+			return { code: 0 };
+		},
+		sendMessage: (...args: unknown[]) => { sent.push(args); },
+	} as any;
+	view.attach(pi, { mode: "tui", ui: ui as any });
+	try {
+		await until(() => writes.some(Boolean));
+		const label = JSON.parse(writes.find(Boolean)!);
+		expect(label).toMatchObject({ children: [], draft: true });
+		await until(async () => {
+			try { return (await lstat(socketDir(label.session, "t7") + "/control")).isSocket(); } catch { return false; }
+		});
+		const request = async (id: string, text: string, session = label.session, owner = "t7") =>
+			JSON.parse((await run("draft", session, id, owner, JSON.stringify({ text }))).stdout);
+		await expect(request("missing", "wrong target")).rejects.toThrow();
+		await expect(request("master", "wrong session", randomUUID())).rejects.toThrow();
+		await expect(request("master", "wrong owner", label.session, "t8")).rejects.toThrow();
+		expect((await request("master", "   ")).error).toBeTruthy();
+		expect((await request("master", "x".repeat(8193))).error).toBeTruthy();
+		expect(editorWrites).toEqual([]);
+		const usage = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		let discussionCalls = 0;
+		view.update("seat", [{ agent: "seat", task: "", status: "running", messages: [], usage }], [{
+			id: "seat", controller: new AbortController(),
+			discussion: () => { discussionCalls++; return { ok: true }; },
+		}]);
+		const wrongTarget = await request("seat", "wrong target").catch(() => undefined);
+		expect(wrongTarget?.ok).not.toBe(true);
+		expect(discussionCalls).toBe(0);
+		const text = '  分析 "$HOME $(echo x)"\n第二行  ';
+		expect(await request("master", text)).toEqual({ id: "master", status: "idle", ok: true });
+		expect(editor).toBe(`Swarm 编组：${text.trim()}`);
+		expect(editorWrites).toHaveLength(1);
+		expect((await request("master", "不可覆盖")).error).toBeTruthy();
+		expect(editorWrites).toHaveLength(1);
+		expect(sent).toEqual([]);
+		await view.clear();
+		await expect(request("master", "expired")).rejects.toThrow();
+		expect(editorWrites).toHaveLength(1);
+	} finally {
+		await view.clear();
+		for (const [key, value] of Object.entries(preserved)) {
+			if (value === undefined) delete process.env[key]; else process.env[key] = value;
 		}
 	}
 });

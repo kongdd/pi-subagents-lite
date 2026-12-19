@@ -4,7 +4,7 @@ import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import type { AgentConfig } from "./agents/agents.ts";
 import type { LiveModel } from "./sdk/live-model.ts";
-import { getResultOutput, type SingleResult, truncateModelOutput } from "./results.ts";
+import { createUnstartedResult, getResultOutput, type SingleResult, truncateModelOutput } from "./results.ts";
 import type { createTasksView } from "./view/tasks-view.ts";
 
 const name = (description: string) => Type.String({ minLength: 1, maxLength: 80, description });
@@ -114,7 +114,15 @@ export function startTeam(
 		const update = view.trackChild(job, { id, parentId, member: member.name, controller, liveModel });
 		const seat = { taskId: id, parentId, liveModel, tool: teamTool(member, id, launch) };
 		delegations.push(link);
-		const result = await dispatch(member.agent, task, seat, childSignal, update);
+		let result: SingleResult;
+		try {
+			result = await dispatch(member.agent, task, seat, childSignal, update);
+		} catch (error) {
+			result = {
+				...createUnstartedResult(member.agent.name, task, undefined, "failed", error instanceof Error ? error.message : String(error)),
+				taskId: id, agentSource: member.agent.source, status: childSignal.aborted ? "aborted" : "failed",
+			};
+		}
 		link.status = result.status;
 		const output = truncateModelOutput(getResultOutput(result));
 		// Do not retain a second copy of every nested transcript outside the job history budget.

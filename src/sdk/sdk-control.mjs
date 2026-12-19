@@ -6,11 +6,23 @@ import { createConnection, createServer } from "node:net";
 import { stripVTControlCharacters } from "node:util";
 
 const validId = value => typeof value === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(value);
-const payloadActions = new Set(["steer", "interrupt", "room", "role", "say", "moderate"]);
+const payloadActions = new Set(["draft", "steer", "interrupt", "room", "role", "say", "moderate", "cancel-snapshot", "transfer"]);
 const validAction = value => value === "status" || value === "cancel" || value === "cancel-dead" || value === "pause" || value === "continue" || payloadActions.has(value);
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const maxRequest = 64 * 1024;
 const maxReply = 512 * 1024;
+
+function validPayload(action, payload) {
+	return isObject(payload) && (action !== "transfer" || (
+		Object.keys(payload).length === 2 &&
+		Object.hasOwn(payload, "leaderId") && Object.hasOwn(payload, "expectedParentId") &&
+		(payload.leaderId === null || validId(payload.leaderId)) &&
+		(payload.expectedParentId === null || validId(payload.expectedParentId))
+	));
+}
+
+const isTaskNumber = value => Number.isSafeInteger(value) && value > 0;
+const isTransferAck = data => data.ok === true && isTaskNumber(data.target) && (data.leader === null || isTaskNumber(data.leader));
 
 function endpoint(session, parent) {
 	if (!validId(session) || typeof parent !== "string" || !/^t[0-9a-z]{1,99}$/.test(parent)) {
@@ -60,6 +72,31 @@ function preview(value, bytes, multiline = false) {
 	return prefix + "…";
 }
 
+// Allow only navigation/search fields; never serialize arbitrary tool arguments.
+// Suppress suspicious values rather than trying to reveal part of a credential.
+const sensitive = /(?:password|passwd|secret|token|api[_-]?key|authorization|credential|private[_-]?key|bearer\s|(?:sk|ghp|github_pat)[-_][a-z0-9])/i;
+function toolArguments(name, args) {
+	if (!isObject(args)) return;
+	const allowed = {
+		ls: ["path", "limit"], find: ["pattern", "path", "limit"],
+		read: ["path", "offset", "limit"],
+		grep: ["pattern", "path", "glob", "ignoreCase", "literal", "context", "limit"],
+	};
+	if (!Object.hasOwn(allowed, name)) return;
+	const fields = allowed[name];
+	const parts = [];
+	for (const key of fields) {
+		const value = args[key];
+		if (typeof value === "string") {
+			if (!value || /[\r\n]/.test(value) || sensitive.test(value)) continue;
+			parts.push(`${key}=${JSON.stringify(preview(value, 256))}`);
+		} else if (typeof value === "boolean" || (Number.isSafeInteger(value) && value >= 0)) {
+			parts.push(`${key}=${value}`);
+		}
+	}
+	return parts.join(" ") || undefined;
+}
+
 const roomStates = new Set(["running", "paused", "completed", "aborted", "failed"]);
 const messageKinds = new Set(["speak", "reply", "agree", "challenge", "summary"]);
 const isSeat = value => Number.isSafeInteger(value) && value >= 0;
@@ -99,8 +136,12 @@ function publicCommand(action, id, data) {
 	if (!validId(data?.status)) return null;
 	const head = { id, status: data.status };
 	if (typeof data.error === "string") return { ...head, error: preview(data.error, 512) };
+	if (action === "transfer") {
+		return isTransferAck(data) ? { ...head, ok: true, target: data.target, leader: data.leader }
+			: { ...head, error: "Invalid transfer reply" };
+	}
 	if (action !== "room") {
-		const command = ["steer", "interrupt", "pause", "continue"].includes(action);
+		const command = ["steer", "interrupt", "pause", "continue", "cancel-snapshot"].includes(action);
 		return data.ok === true ? { ...head, ok: true } : { ...head, error: command ? "Invalid instruction reply" : "Invalid discussion reply" };
 	}
 	const room = publicRoom(data.room);
@@ -128,8 +169,10 @@ function activity(data) {
 		const text = [];
 		for (const part of parts) {
 			if (assistant && part.type === "toolCall") {
-				const command = part.name === "bash" ? part.arguments?.command : undefined;
-				calls.push({ index, turn, id: part.id, name: part.name, command });
+				const raw = part.name === "bash" ? part.arguments?.command : undefined;
+				const command = typeof raw === "string" && !sensitive.test(raw) ? raw : undefined;
+				const args = toolArguments(part.name, part.arguments);
+				calls.push({ index, turn, id: part.id, name: part.name, command, args });
 			}
 			if (part.type === "text" && part.text?.trim()) text.push(part.text);
 		}
@@ -144,9 +187,10 @@ function activity(data) {
 
 	// Keep even escaped JSON under maxReply. Report totals so a partial history is explicit.
 	const pending = data.status === "running" ? "running" : "unknown";
-	const tools = calls.slice(-256).map(({ index, turn, id, name, command }, i, recent) => ({
+	const tools = calls.slice(-256).map(({ index, turn, id, name, command, args }, i, recent) => ({
 		index, turn, name: preview(name, 128), status: results.get(id) ?? pending,
 		command: preview(command, i >= recent.length - 12 ? 2048 : 160, true),
+		args: preview(args, i >= recent.length - 12 ? 1024 : 160),
 	}));
 	const chats = messages.slice(-48).map(({ index, role, text, delivery }) => ({
 		index, role, delivery, text: preview(text.join("\n"), 3072, true),
@@ -157,7 +201,7 @@ function activity(data) {
 	};
 }
 
-// Only expose the bounded Bash preview, never raw argument objects, results or error stacks.
+// Only expose bounded tool previews, never raw argument objects, results or error stacks.
 function publicResult(action, id, data) {
 	if (action !== "status" && action !== "cancel" && action !== "cancel-dead") return publicCommand(action, id, data);
 	if (!validId(data?.status)) return null;
@@ -197,7 +241,7 @@ export async function startSdkControl(session, parent, handle) {
 		const [action, target, id, owner, payload] = frame;
 		const write = payloadActions.has(action);
 		if (!validAction(action) || !validId(id) || target !== session || owner !== parent) return socket.destroy();
-		if (frame.length !== (write ? 5 : 4) || (write && !isObject(payload))) return socket.destroy();
+		if (frame.length !== (write ? 5 : 4) || (write && !validPayload(action, payload))) return socket.destroy();
 		const data = await handle(write ? { action, id, payload } : { action, id });
 		if (!closing && !socket.destroyed) socket.end(reply(action, id, data));
 	}
@@ -239,14 +283,14 @@ export async function startSdkControl(session, parent, handle) {
 	}
 }
 
-function parsePayload(body) {
+function parsePayload(action, body) {
 	let payload;
 	try {
 		payload = JSON.parse(body);
 	} catch {
 		throw new Error("Invalid arguments");
 	}
-	if (!isObject(payload)) throw new Error("Invalid arguments");
+	if (!validPayload(action, payload)) throw new Error("Invalid arguments");
 	return payload;
 }
 
@@ -254,7 +298,7 @@ async function main(args) {
 	const [action, session, id, parent, body] = args;
 	const write = payloadActions.has(action);
 	if (args.length !== (write ? 5 : 4) || !validAction(action) || !validId(id)) throw new Error("Invalid arguments");
-	const payload = write ? parsePayload(body) : undefined;
+	const payload = write ? parsePayload(action, body) : undefined;
 	const dir = endpoint(session, parent);
 	const path = dir + "/control";
 	const folder = await lstat(dir);
@@ -269,6 +313,9 @@ async function main(args) {
 		socket.write(JSON.stringify(write ? [action, session, id, parent, payload] : [action, session, id, parent]) + "\n");
 		const result = await response;
 		if (result?.id !== id || !validId(result.status)) throw new Error("SDK task is unavailable");
+		if (action === "transfer" && !isTransferAck(result) && !(typeof result.error === "string" && result.error.trim())) {
+			throw new Error("SDK transfer was not acknowledged");
+		}
 		console.log(JSON.stringify(result));
 	} finally {
 		socket.destroy();

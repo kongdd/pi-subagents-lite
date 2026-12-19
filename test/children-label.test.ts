@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { ChildProgress } from "../src/view/children-label.ts";
 import { createTasksView } from "../src/view/tasks-view.ts";
+import { inboxes } from "../src/sdk/instructions.ts";
+import { TaskFlow, taskFlows } from "../src/sdk/task-flow.ts";
 
 const env = ["HC_TERMINAL_ID", "PI_LITE_WORKER"].map((key) => [key, process.env[key]] as const);
 const child = {
@@ -39,8 +41,28 @@ function harness(write: (value: string) => { code: number } | Promise<{ code: nu
 			return write(value);
 		},
 	} as any;
-	return { pi, writes, latest: () => JSON.parse(writes.at(-1)!) as { session: string; children: ChildProgress[] } };
+	return { pi, writes, latest: () => JSON.parse(writes.at(-1)!) as { session: string; children: ChildProgress[]; signals?: [number, number, number][] } };
 }
+
+test("reuse lineage survives mutable results and foreground cleanup, with a private fallback", async () => {
+	const { pi, writes, latest } = harness();
+	const view = createTasksView();
+	view.attach(pi, { mode: "tui" });
+	const controls = () => [{ id: crypto.randomUUID(), controller: new AbortController() }];
+	try {
+		const first = { ...child, status: "completed", resumeId: "/private/first" };
+		view.update("first", [first], controls());
+		delete (first as { resumeId?: string }).resumeId;
+		view.update("second", [{ ...child, status: "completed", reusedFrom: "/private/first", resumeId: "/private/second" }], controls());
+		view.finishForeground("second");
+		view.update("third", [{ ...child, status: "completed", reusedFrom: "/private/second" }], controls());
+		view.update("unknown", [{ ...child, status: "completed", reusedFrom: "/private/unknown" }], controls());
+		view.update("fresh", [{ ...child, status: "completed" }], controls());
+		await until(() => writes.length > 0);
+		expect(latest().children.map(row => [row.n, row.reusedFrom])).toEqual([[1, undefined], [3, 1], [4, true], [5, undefined]]);
+		expect(writes.join()).not.toContain("/private/");
+	} finally { await view.clear(); }
+});
 
 test("workers and non-Herdr or headless sessions never write the label", async () => {
 	const { pi, writes } = harness();
@@ -133,4 +155,59 @@ test("failed label writes retry the latest snapshot without replaying intermedia
 	} finally {
 		await view.clear();
 	}
+});
+
+
+test("Swarm signals represent real deliveries and task lifecycle, stay bounded, and reset", async () => {
+	const { pi, writes, latest } = harness();
+	const view = createTasksView();
+	view.attach(pi, { mode: "tui" });
+	const running = { ...child, status: "running" };
+	const lead = { id: "lead", member: "leader", controller: new AbortController() };
+	const report = { id: "report", member: "report", parentId: "lead", controller: new AbortController() };
+	const sibling = { id: "sibling", member: "sibling", parentId: "lead", controller: new AbortController() };
+	try {
+		view.update("job", [running], [lead]);
+		const updateReport = view.trackChild("job", report);
+		const updateSibling = view.trackChild("job", sibling);
+		const a = { ...running }, b = { ...running };
+		updateReport(a); updateSibling(b);
+		for (const worker of [running, a, b]) inboxes.set(worker, async () => true);
+		view.sendMessage({ target: "scout", text: "private manager message" }, "manager", "report");
+		view.sendMessage({ target: "sibling", text: "private sibling message" }, "sibling", "report");
+		view.sendMessage({ target: "report", text: "private downward message" }, "down", "lead");
+		view.sendMessage({ target: "@master", text: "private help" }, "help", "report", () => {});
+		view.sendMessage({ target: 2, text: "private master message" }, "master");
+		view.sendMessage({ target: 2, text: "private master message" }, "master");
+		expect(() => view.sendMessage({ target: "missing", text: "private" }, "bad", "report")).toThrow();
+		view.manage("steer", 2, "private instruction");
+		expect(() => view.manage("steer", 2, " ")).toThrow();
+		const flow = new TaskFlow(() => {}, () => {});
+		taskFlows.set(a, flow);
+		view.manage("interrupt", 2, "private interruption");
+		expect(() => view.manage("interrupt", 2, "duplicate")).toThrow();
+		flow.delivered();
+		updateReport({ ...a, status: "completed" });
+		updateReport({ ...a, status: "completed" });
+		view.update("job", [{ ...running, status: "completed" }]);
+		await until(() => writes.length > 0);
+		expect(latest().signals).toEqual([
+			[1, 0, 1], [2, 1, 2], [3, 1, 3], [4, 2, 1], [5, 2, 3],
+			[6, 1, 2], [7, 2, 0], [8, 0, 2], [9, 0, 2], [10, 0, 2], [11, 2, 1], [12, 1, 0],
+		]);
+		expect(writes.at(-1)).not.toContain("private");
+		const count = writes.length;
+		await Bun.sleep(450);
+		expect(writes).toHaveLength(count);
+		for (let i = 0; i < 30; i++) view.sendMessage({ target: 3, text: "secret" }, `repeat${i}`);
+		await until(() => writes.length > count);
+		expect(latest().signals).toEqual(Array.from({ length: 24 }, (_, i) => [i + 19, 0, 3]));
+		const previous = latest().session;
+		await view.clear();
+		view.attach(pi, { mode: "tui" });
+		view.update("new", [running], [{ id: "new", controller: new AbortController() }]);
+		await until(() => writes.at(-1)?.includes('"signals"') === true);
+		expect(latest().session).not.toBe(previous);
+		expect(latest().signals).toEqual([[1, 0, 1]]);
+	} finally { await view.clear(); }
 });

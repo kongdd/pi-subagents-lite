@@ -1,10 +1,8 @@
-export type SdkControlAction = "status" | "cancel" | "cancel-dead" | "steer" | "interrupt" | "pause" | "continue" | "room" | "role" | "say" | "moderate";
+export type SdkControlAction = "status" | "cancel" | "cancel-dead" | "steer" | "interrupt" | "pause" | "continue" | "room" | "role" | "say" | "moderate" | "transfer";
 
-export interface SdkControlRequest {
-	action: SdkControlAction;
-	id: string;
-	payload?: Record<string, unknown>;
-}
+export type SdkControlRequest =
+	| { action: Exclude<SdkControlAction, "transfer">; id: string; payload?: Record<string, unknown> }
+	| { action: "transfer"; id: string; payload: { leaderId: string | null; expectedParentId: string | null } };
 
 export interface SdkControlData {
 	status: string;
@@ -27,6 +25,8 @@ export interface SdkControlData {
 	instructions?: { index: number; text: string; state: "queued" | "delivered" | "missed" }[];
 	history?: import("@earendil-works/pi-ai").Message[];
 	ok?: boolean;
+	target?: number;
+	leader?: number | null;
 	error?: string;
 	room?: unknown;
 }

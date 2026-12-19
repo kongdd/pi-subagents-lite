@@ -91,7 +91,7 @@ test("built-in, user and project discovery respect precedence and scope", async 
   try {
     const find = (scope: "user" | "both" | "project") => discoverAgents(project, scope).agents.find((a) => a.name === "scout");
     const builtins = discoverAgents(project, "user").agents.filter((a) => a.source === "builtin");
-    expect(builtins.map((a) => a.name).sort()).toEqual(["reviewer", "scout", "worker"]);
+    expect(builtins.map((a) => a.name).sort()).toEqual(["leader", "reviewer", "scout", "worker"]);
     expect(find("user")?.source).toBe("builtin");
     expect(find("user")?.model).toBeUndefined();
     expect(find("project")).toBeUndefined();
@@ -173,6 +173,7 @@ test("npm package includes built-in definitions", () => {
   const entry = Array.isArray(packed) ? packed[0] : packed["pi-subagents-lite"];
   const files = entry.files.map((file: { path: string }) => file.path);
   expect(files.filter((file: string) => file.startsWith("agents/")).sort()).toEqual([
+    "agents/leader.md",
     "agents/reviewer.md",
     "agents/scout.md",
     "agents/worker.md",
@@ -181,6 +182,7 @@ test("npm package includes built-in definitions", () => {
 
 test("description and execution use the same discovered agents", async () => {
   expect(tool.description).toContain("one: first agent");
+  expect(tool.description).toContain("leader:");
   expect(tool.description).toContain("worker:");
   writeFileSync(path.join(root, "agents", "two.md"), "---\nname: two\ndescription: second agent\n---\nPrompt\n");
   handlers.session_start({}, ctx);

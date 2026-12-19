@@ -14,6 +14,10 @@ type Child = {
 };
 type Reference = (jobId: string, taskIndex: number) => { n: number } | undefined;
 type NestedReference = (jobId: string, taskId: string) => { n: number } | undefined;
+type CompletionRouting = {
+	routeCompletion: (jobId: string, taskIndex: number, text: string) => boolean;
+	signalCompletionToMaster: (jobId: string, taskIndex: number) => void;
+};
 
 function compact(text = "", limit = 240) {
 	const line = stripTerminalSequences(text).replace(/[\p{Cc}\p{Cf}\p{Cs}\s]+/gu, " ").trim();
@@ -36,9 +40,9 @@ function summarize(child: Child) {
 	return reason && answer ? compact(`${reason} — ${answer}`) : reason || answer || "(no output)";
 }
 
-/** Keep this observer with the session runtime across reloads; enqueue owns delivery. */
+/** Keep this observer with the session runtime across reloads to deduplicate both delivery paths. */
 export function createChildNotifications(
-	enqueue: (text: string) => void, reference?: Reference, nestedReference?: NestedReference,
+	enqueue: (text: string) => void, reference?: Reference, nestedReference?: NestedReference, routing?: CompletionRouting,
 ) {
 	const announced = new Map<string, Set<number | string>>();
 	const report = (jobId: string, key: number | string, label: string, subject: string, child: Readonly<Child>) => {
@@ -50,7 +54,11 @@ export function createChildNotifications(
 		children.add(key);
 		const context = child.contextPercent === undefined ? "" : ` · context ${child.contextPercent}%`;
 		const resume = child.terminal && child.resumeId ? ` [resume: ${child.resumeId}${context}]` : "";
-		enqueue(`Subagent ${jobId} ${label} (${compact(subject, 40)}): ${status} — ${summarize(child)}${resume}`);
+		const text = `Subagent ${jobId} ${label} (${compact(subject, 40)}): ${status} — ${summarize(child)}${resume}`;
+		const topLevel = typeof key === "number";
+		if (status === "completed" && topLevel && routing?.routeCompletion(jobId, key, text)) return true;
+		enqueue(text);
+		if (topLevel) routing?.signalCompletionToMaster(jobId, key);
 		return true;
 	};
 	return {

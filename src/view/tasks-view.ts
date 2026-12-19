@@ -4,7 +4,7 @@ import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { createChildrenLabel, type ChildProgress } from "./children-label.ts";
 import { inboxes } from "../sdk/instructions.ts";
 import { taskFlows } from "../sdk/task-flow.ts";
-import { createTaskMail } from "../sdk/task-mail.ts";
+import { createTaskMail, enqueueCompletion } from "../sdk/task-mail.ts";
 import type { LiveModel } from "../sdk/live-model.ts";
 import { modelReference } from "../agents/agents.ts";
 
@@ -19,17 +19,54 @@ type Child = {
 	waitingForAuthorization?: boolean;
 	contextPercent?: number;
 	resumeId?: string;
+	reusedFrom?: string;
 	action?: string;
 	summary?: string;
 	messages: Message[];
 	usage: { turns: number; input: number; output: number; cacheRead: number; cacheWrite: number };
 };
+export type StoredTask = {
+	job: string;
+	number: number;
+	id: string;
+	member?: string;
+	task: string;
+	agent: string;
+	model?: string;
+	reusedFrom?: number | true;
+	usage: Child["usage"];
+	contextPercent?: number;
+	ended?: number;
+};
+
+export function parseStoredTask(bytes: Buffer): StoredTask | undefined {
+	try {
+		if (bytes.length > 64 * 1024) return;
+		const value = JSON.parse(bytes.toString()) as StoredTask;
+		const text = (v: unknown, max: number) => typeof v === "string" && v.length > 0 && v.length <= max;
+		const optionalText = (v: unknown, max: number) => v === undefined || text(v, max);
+		const nonnegative = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+		if (!value || typeof value !== "object" || !text(value.job, 128) || !text(value.id, 128) ||
+			!Number.isSafeInteger(value.number) || value.number < 1 || !text(value.task, 32768) || !text(value.agent, 256) ||
+			!optionalText(value.member, 256) || !optionalText(value.model, 256) ||
+			!(value.reusedFrom === undefined || value.reusedFrom === true ||
+				(Number.isSafeInteger(value.reusedFrom) && value.reusedFrom > 0)) ||
+			(value.ended !== undefined && !nonnegative(value.ended)) ||
+			(value.contextPercent !== undefined && !nonnegative(value.contextPercent)) ||
+			!value.usage || ![value.usage.turns, value.usage.input, value.usage.output, value.usage.cacheRead, value.usage.cacheWrite].every(nonnegative)) return;
+		return value;
+	} catch { return; }
+}
+
 type Discussion = (action: string, payload: unknown) => Record<string, unknown>;
 type Control = {
 	id: string;
 	parentId?: string;
 	member?: string;
 	controller: AbortController;
+	jobSignal?: AbortSignal;
+	background?: boolean;
+	team?: boolean;
 	liveModel?: LiveModel;
 	room?: string;
 	seat?: number;
@@ -42,6 +79,8 @@ export type Entry = {
 	sdk?: Control;
 	number: number;
 	parentNumber?: number;
+	transferred?: true;
+	reusedFrom?: number | true;
 	task: string;
 	child: Child;
 	started?: number;
@@ -52,8 +91,31 @@ export type Entry = {
 };
 
 function canCancel(entry: Entry): entry is Entry & { sdk: Control } {
-	return !!entry.sdk && !entry.sdk.controller.signal.aborted &&
+	return !!entry.sdk && !entry.sdk.controller.signal.aborted && !entry.sdk.jobSignal?.aborted &&
 		(entry.child.status === "running" || entry.child.status === "pending");
+}
+
+function ordinaryRunning(entry: Entry): entry is Entry & { sdk: Control } {
+	if (!canCancel(entry) || entry.ended !== undefined || entry.child.status !== "running" ||
+		entry.sdk.room || entry.sdk.discussion || entry.sdk.liveModel?.wake) return false;
+	const flow = taskFlows.get(entry.child);
+	return !flow || flow.state === "running";
+}
+
+function transferable(entry: Entry): entry is Entry & { sdk: Control } {
+	return ordinaryRunning(entry) && entry.sdk.background === true && !entry.sdk.team &&
+		(!entry.sdk.parentId || entry.transferred === true) &&
+		(entry.child.agent === "worker" || entry.child.agent === "scout");
+}
+
+function acceptsTransfers(entry: Entry): entry is Entry & { sdk: Control } {
+	return ordinaryRunning(entry) && entry.sdk.background === true && !entry.sdk.parentId &&
+		entry.child.agent === "leader" && inboxes.has(entry.child);
+}
+
+function runtimeParent(entry: Entry) {
+	// Dynamic authority never changes the abort signals of independent jobs.
+	return entry.transferred ? undefined : entry.sdk?.parentId;
 }
 
 function cancel(entry: Entry) {
@@ -80,6 +142,7 @@ function repeatedCalls(messages: Message[]) {
 }
 const LABEL_CHILD_LIMIT = 32;
 const SDK_LABEL_LIMIT = 128;
+const completionStates = new Set(["completed", "failed", "partial", "aborted"]);
 
 export function herdrParent(mode?: ExtensionContext["mode"]) {
 	const id = process.env.HC_TERMINAL_ID;
@@ -129,6 +192,8 @@ function taskLine(entry: Entry) {
 }
 
 const validRoomId = /^[a-zA-Z0-9_-]{1,100}$/;
+const isNullableTaskId = (value: unknown): value is string | null =>
+	value === null || (typeof value === "string" && validRoomId.test(value));
 const validAvatar = /^[a-z][a-z0-9_-]{0,31}$/;
 const isObject = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
@@ -152,10 +217,10 @@ function activeFlow(entry: Entry) {
 }
 
 function steer(entry: Entry, payload: unknown, interrupt = false) {
-	const { child, sdk } = entry;
+	const { child } = entry;
 	const { status } = child;
 	const send = inboxes.get(child);
-	if (!sdk || status !== "running" || sdk.controller.signal.aborted || !send) {
+	if (!canCancel(entry) || status !== "running" || !send) {
 		return { status, error: "Task is not accepting instructions" };
 	}
 	if (!isObject(payload) || Object.keys(payload).length !== 1 || typeof payload.text !== "string"
@@ -178,7 +243,7 @@ function steer(entry: Entry, payload: unknown, interrupt = false) {
 	}
 }
 
-export function createTasksView() {
+export function createTasksView(fallbackCompletion?: (text: string) => void) {
 	let api: Pick<ExtensionAPI, "exec" | "sendMessage"> | undefined;
 	let ui: ExtensionContext["ui"] | undefined;
 	const receipts: Parameters<ExtensionContext["ui"]["notify"]>[] = [];
@@ -189,9 +254,21 @@ export function createTasksView() {
 			api.sendMessage({ customType: "subagent-loop", content, display: true }, { triggerTurn: true, deliverAs: "followUp" });
 		}
 	}
-	const tasks = new Map<string, Entry[]>();
-	const allEntries = () => [...tasks.values()].flat();
-	const sendMessage = createTaskMail(allEntries);
+	type JobEntries = (Entry | null)[];
+	const tasks = new Map<string, JobEntries>();
+	// Restored and finalized foreground jobs can be removed once all entries move out.
+	const publishing = new WeakSet<JobEntries>();
+	// Keep lineage independent of mutable results and bounded across long sessions.
+	const origins = new Map<string, number>();
+	const allEntries = () => [...tasks.values()].flat().filter(entry => entry !== null);
+	const signals: [number, number, number][] = [];
+	let sequence = 0;
+	const signal = (from: number, to: number) => {
+		signals.push([++sequence, from, to]);
+		if (signals.length > 24) signals.shift();
+		label?.changed();
+	};
+	const sendMessage = createTaskMail(allEntries, signal);
 	let next = 1;
 	let session = 0;
 	let label: ReturnType<typeof createChildrenLabel> | undefined;
@@ -215,7 +292,11 @@ export function createTasksView() {
 		n: entry.number,
 		...(entry.sdk && { backend: "sdk", id: entry.sdk.id }),
 		...(entry.sdk?.parentId && { parentId: entry.sdk.parentId }),
+		...(entry.transferred && { transferred: true as const }),
+		...(transferable(entry) && { transferable: true as const }),
+		...(acceptsTransfers(entry) && { acceptsTransfers: true as const }),
 		...(entry.sdk?.member && { member: labelPreview(entry.sdk.member, 80) }),
+		...(entry.reusedFrom !== undefined && { reusedFrom: entry.reusedFrom }),
 		...seatMeta(entry.sdk),
 		agent: labelPreview(entry.child.agent, 40),
 		status: entry.child.status,
@@ -229,9 +310,23 @@ export function createTasksView() {
 		contextPercent: entry.child.contextPercent,
 	});
 	const snapshot = () => visible().map(progress);
+	function parentNumber(entry: Entry) {
+		if (entry.parentNumber) return entry.parentNumber;
+		if (!entry.sdk?.parentId) return 0;
+		return allEntries().find(other => other.sdk?.id === entry.sdk?.parentId)?.number;
+	}
+	function rememberOrigin(entry: Entry, child: Child) {
+		if (!entry.sdk) return;
+		if (child.reusedFrom && entry.reusedFrom === undefined) entry.reusedFrom = origins.get(child.reusedFrom) ?? true;
+		if (child.resumeId && !origins.has(child.resumeId)) {
+			origins.set(child.resumeId, typeof entry.reusedFrom === "number" ? entry.reusedFrom : entry.number);
+			if (origins.size > 256) origins.delete(origins.keys().next().value!);
+		}
+	}
 	function updateEntry(id: string, entry: Entry, child: Child) {
 		const now = Date.now();
 		entry.child = child;
+		rememberOrigin(entry, child);
 		if (child.status === "running" && child.usage.turns >= 5 && entry.checked !== child.usage.turns) {
 			entry.checked = child.usage.turns;
 			const repeated = repeatedCalls(child.messages);
@@ -242,20 +337,138 @@ export function createTasksView() {
 			entry.warned = repeated;
 		}
 		if (child.status === "running") entry.started ??= now;
-		else if (child.status !== "pending") entry.ended ??= now;
+		else if (child.status !== "pending" && entry.ended === undefined) {
+			entry.ended = now;
+			const parent = parentNumber(entry);
+			// A transferred member's signal belongs to actual completion mail, not the status update.
+			if (entry.sdk && !entry.transferred && parent !== undefined) signal(entry.number, parent);
+		}
+	}
+	function reparent(entries: Entry[], target?: Entry, leader?: Entry | null) {
+		if (!target || !transferable(target)) throw new Error("Target must be an active ordinary background SDK worker or scout managed by Master or transferred by Master.");
+		if (leader === undefined || (leader !== null && !acceptsTransfers(leader))) {
+			throw new Error("Leader must be an active top-level SDK leader accepting messages.");
+		}
+		// Validate by identity, never by display order: a new manager can have a larger number.
+		const parent = leader?.sdk;
+		const visited = new Set([target.sdk.id]);
+		for (let id = parent?.id; id; id = entries.find(entry => entry.sdk?.id === id)?.sdk?.parentId) {
+			if (visited.has(id)) throw new Error("Management transfer would create a cycle.");
+			visited.add(id);
+		}
+		if (target.sdk.parentId !== parent?.id) {
+			if (leader && parent) {
+				target.sdk.parentId = parent.id;
+				target.parentNumber = leader.number;
+				target.transferred = true;
+			} else {
+				delete target.sdk.parentId;
+				delete target.parentNumber;
+				delete target.transferred;
+			}
+			label?.changed();
+		}
+		return { target: target.number, leader: leader?.number ?? null };
+	}
+	function transfer(target: number, leader: number | null) {
+		const entries = allEntries();
+		return reparent(entries, entries.find(entry => entry.number === target),
+			leader === null ? null : entries.find(entry => entry.number === leader));
+	}
+	function transferById(id: string, leaderId: string | null, expectedParentId: string | null) {
+		const entries = allEntries();
+		const target = entries.find(entry => entry.sdk?.id === id);
+		if (!target?.sdk) throw new Error("Target task is no longer in this session.");
+		if ((target.sdk.parentId ?? null) !== expectedParentId) throw new Error("Target task's manager changed; refresh and try again.");
+		return reparent(entries, target, leaderId === null ? null : entries.find(entry => entry.sdk?.id === leaderId));
+	}
+	function transferredCompletion(jobId: string, taskIndex: number) {
+		const entry = tasks.get(jobId)?.[taskIndex];
+		if (entry?.transferred && completionStates.has(entry.child.status)) return entry;
+	}
+	function signalCompletionToMaster(jobId: string, taskIndex: number) {
+		const entry = transferredCompletion(jobId, taskIndex);
+		if (entry) signal(entry.number, 0);
+	}
+	function routeCompletion(jobId: string, taskIndex: number, text: string) {
+		const entry = transferredCompletion(jobId, taskIndex);
+		const sdk = entry?.sdk;
+		if (!entry || !sdk?.parentId) return false;
+		const leader = allEntries().find(other => other.sdk?.id === sdk.parentId);
+		if (!leader || !acceptsTransfers(leader)) return false;
+		const origin = session;
+		try {
+			enqueueCompletion(leader, sdk.id, text, () => {
+				if (session !== origin || !fallbackCompletion) return;
+				fallbackCompletion(text);
+				signal(entry.number, 0);
+			});
+		} catch {
+			return false;
+		}
+		signal(entry.number, leader.number);
+		return true;
 	}
 	function control({ action, id, payload }: { action: string; id: string; payload?: unknown }) {
+		// Only fill an empty Pi editor. The user reviews and submits the roster in the master session.
+		if (action === "draft") {
+			if (id !== "master" || !ui?.getEditorText || !ui.setEditorText) return;
+			if (!isObject(payload) || typeof payload.text !== "string" || !payload.text.trim() || Buffer.byteLength(payload.text) > 8192) {
+				return { status: "idle", error: "Invalid Swarm draft." };
+			}
+			if (ui.getEditorText()) return { status: "idle", error: "司令已有草稿，请先处理原有输入。" };
+			ui.setEditorText(`Swarm 编组：${payload.text.trim()}`);
+			return { status: "idle", ok: true };
+		}
 		const entry = allEntries().find(entry => entry.sdk?.id === id);
 		if (!entry?.sdk) return;
 		const { child, sdk } = entry;
 		if (action === "cancel") return cancel(entry);
+		if (action === "transfer") {
+			if (!isObject(payload) || Object.keys(payload).length !== 2 || !Object.hasOwn(payload, "leaderId") ||
+				!Object.hasOwn(payload, "expectedParentId") || !isNullableTaskId(payload.leaderId) || !isNullableTaskId(payload.expectedParentId)) {
+				return { status: child.status, error: "Expected leaderId and expectedParentId (task IDs or null)." };
+			}
+			try {
+				return { status: child.status, ok: true, ...transferById(id, payload.leaderId, payload.expectedParentId) };
+			} catch (error) {
+				return { status: child.status, error: error instanceof Error ? error.message : "Management transfer failed." };
+			}
+		}
+		if (action === "cancel-snapshot") {
+			if (!isObject(payload) || Object.keys(payload).some(key => key !== "ids") || !Array.isArray(payload.ids) ||
+				!payload.ids.every((value: unknown) => typeof value === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(value))) {
+				return { status: child.status, error: "Invalid cleanup snapshot." };
+			}
+			const allowed = new Set(payload.ids);
+			const entries = allEntries();
+			const affected = new Set([id]);
+			const rooms = new Set<string>();
+			let size: number;
+			do {
+				size = affected.size + rooms.size;
+				for (const other of entries) {
+					if (!other.sdk) continue;
+					if (affected.has(other.sdk.id) && other.sdk.room) rooms.add(other.sdk.room);
+					const parent = runtimeParent(other);
+					if ((parent && affected.has(parent)) || (other.sdk.room && rooms.has(other.sdk.room))) affected.add(other.sdk.id);
+				}
+			} while (size !== affected.size + rooms.size);
+			if (!canCancel(entry) || entries.some(other => canCancel(other) && affected.has(other.sdk.id) && !allowed.has(other.sdk.id)))
+				return { status: child.status, error: "Task cleanup snapshot changed." };
+			cancel(entry);
+			return { status: "canceling", ok: true };
+		}
 		if (action === "cancel-dead") {
 			const entries = allEntries();
 			const descendants = new Set([id]);
 			let size: number;
 			do {
 				size = descendants.size;
-				for (const other of entries) if (other.sdk?.parentId && descendants.has(other.sdk.parentId)) descendants.add(other.sdk.id);
+				for (const other of entries) {
+					const parent = runtimeParent(other);
+					if (other.sdk && parent && descendants.has(parent)) descendants.add(other.sdk.id);
+				}
 			} while (size !== descendants.size);
 			const risk = entries.some(other => other !== entry && other.sdk && descendants.has(other.sdk.id) && canCancel(other));
 			const last = child.lastActivity;
@@ -264,7 +477,11 @@ export function createTasksView() {
 			}
 			return cancel(entry);
 		}
-		if (action === "steer" || action === "interrupt") return steer(entry, payload, action === "interrupt");
+		if (action === "steer" || action === "interrupt") {
+			const result = steer(entry, payload, action === "interrupt");
+			if (result.ok) signal(0, entry.number);
+			return result;
+		}
 		if (action === "pause" || action === "continue") {
 			const flow = activeFlow(entry);
 			if (!flow) return { status: child.status, error: "Task does not support this action." };
@@ -285,7 +502,7 @@ export function createTasksView() {
 				activeModel: sdk.liveModel?.current,
 				nextModel: canCancel(entry) && sdk.liveModel?.next ? modelReference(sdk.liveModel.next) : undefined,
 				quotaPaused: !!sdk.liveModel?.wake, flow: activeFlow(entry)?.state,
-				canSteer: child.status === "running" && !sdk.controller.signal.aborted && inboxes.has(child),
+				canSteer: child.status === "running" && canCancel(entry) && inboxes.has(child),
 				repeated: entry.warned === true,
 				answer: stripTerminalSequences((answer || child.summary || "").slice(0, 4096)),
 			};
@@ -377,6 +594,7 @@ export function createTasksView() {
 			}
 			try {
 				const receipt = send(match[2]);
+				if (receipt && entry.sdk) signal(0, number);
 				const origin = session;
 				ui = ctx.ui;
 				if (!receipt) {
@@ -405,6 +623,10 @@ export function createTasksView() {
 		command,
 		killAgents,
 		manage,
+		transfer,
+		transferById,
+		routeCompletion,
+		signalCompletionToMaster,
 		sendMessage,
 		modelTargets() {
 			return allEntries().filter(canCancel).flatMap(({ number, sdk, child }) =>
@@ -419,7 +641,8 @@ export function createTasksView() {
 			if (label) return label.attach(exec);
 			const terminal = herdrParent(ctx?.mode);
 			if (!terminal) return;
-			label = createChildrenLabel(exec, terminal, snapshot, control);
+			const draft = typeof ui?.getEditorText === "function" && typeof ui.setEditorText === "function";
+			label = createChildrenLabel(exec, terminal, snapshot, control, () => signals, draft);
 			changed();
 		},
 		detach() {
@@ -429,15 +652,95 @@ export function createTasksView() {
 		},
 		reference(id: string, taskIndex: number | string) {
 			const entries = tasks.get(id);
-			const entry = typeof taskIndex === "number" ? entries?.[taskIndex] : entries?.find(entry => entry.sdk?.id === taskIndex);
+			const entry = typeof taskIndex === "number" ? entries?.[taskIndex] : entries?.find(entry => entry?.sdk?.id === taskIndex);
 			if (label && entry) return { taskIndex, n: entry.number, ...(activeFlow(entry) && { flow: activeFlow(entry)?.state }), ...(entry.child.terminal && { address: `terminal:${entry.child.terminal}` }) };
+		},
+		/** Transfer a successfully resumed member's identity to its new task. */
+		continueMember(resumeId: string, job: string, index: number) {
+			const target = tasks.get(job)?.[index];
+			if (!target?.sdk) return;
+			for (const [oldJob, entries] of tasks) {
+				const oldIndex = entries.findIndex(entry => entry?.sdk && entry !== target &&
+					entry.child.status === "completed" && entry.child.resumeId === resumeId);
+				const old = entries[oldIndex];
+				if (!old?.sdk) continue;
+				target.number = old.number;
+				target.sdk.id = old.sdk.id;
+				target.sdk.member = old.sdk.member;
+				// Later snapshots still use the original result indices, even in the same chain.
+				entries[oldIndex] = null;
+				if (!publishing.has(entries) && entries.every(entry => entry === null)) tasks.delete(oldJob);
+				changed();
+				return;
+			}
+		},
+		/** Compact identity and presentation state; conversation remains in the checkpoint. */
+		memberSnapshot(job: string, resumeId: string, index?: number, result?: Child): StoredTask | undefined {
+			const entry = index === undefined ? tasks.get(job)?.find(entry => entry?.child.resumeId === resumeId) : tasks.get(job)?.[index];
+			const child = result ?? entry?.child;
+			if (!entry?.sdk || entry.sdk.room || runtimeParent(entry) || child?.status !== "completed") return;
+			return {
+				job, number: entry.number, id: entry.sdk.id, member: entry.sdk.member,
+				task: entry.task, agent: child.agent, model: child.model,
+				reusedFrom: entry.reusedFrom, usage: child.usage,
+				contextPercent: child.contextPercent, ended: entry.ended ?? Date.now(),
+			};
+		},
+		/** Restore only validated completed ordinary SDK entries; never restart a task. */
+		restoreMember(saved: StoredTask, resumeId: string, readHistory: () => import("../sdk/member-history.ts").MemberHistory, action?: string) {
+			if (allEntries().some(entry => entry.number === saved.number || entry.sdk?.id === saved.id)) return false;
+			let history: ReturnType<typeof readHistory> | undefined;
+			function historyForRequest() {
+				if (!history) {
+					history = readHistory();
+					// Status reads the same history for both the answer and conversation.
+					queueMicrotask(() => { history = undefined; });
+				}
+				return history;
+			}
+			const child: Child = {
+				agent: saved.agent, model: saved.model, task: saved.task, status: "completed", resumeId,
+				usage: saved.usage, contextPercent: saved.contextPercent,
+				get messages() { return historyForRequest().messages ?? []; },
+				get summary() { return historyForRequest().unavailable; },
+				get action() {
+					if (action === undefined) {
+						// Legacy metadata has no preview; retain the preview, not the messages.
+						const result = readHistory();
+						if (!result.messages) return result.unavailable;
+						const preview = lastAction(result.messages);
+						// Let the existing formatter handle unusual tool names verbatim.
+						if (short(preview, 80) !== preview) return undefined;
+						action = preview;
+					}
+					return action;
+				},
+			};
+			const entry: Entry = {
+				number: saved.number, task: saved.task, child, reusedFrom: saved.reusedFrom,
+				ended: saved.ended ?? Date.now(), sdk: { id: saved.id, member: saved.member, controller: new AbortController() },
+			};
+			const entries = tasks.get(saved.job) ?? [];
+			entries.push(entry);
+			tasks.set(saved.job, entries);
+			next = Math.max(next, saved.number + 1);
+			rememberOrigin(entry, child);
+			changed();
+			return true;
 		},
 		update(id: string, children: Child[], controls?: Control[]) {
 			const entries = tasks.get(id) ?? [];
+			publishing.add(entries);
 			for (let i = 0; i < children.length; i++) {
+				const previous = entries[i];
+				if (previous === null) continue;
 				const child = children[i];
 				// Keep the unexpanded task: a chain can substitute a worker's full output.
-				const entry: Entry = entries[i] ?? { number: next++, task: child.task, child, sdk: controls?.[i] };
+				const entry: Entry = previous ?? { number: next++, task: child.task, child, sdk: controls?.[i] };
+				if (!previous && entry.sdk) {
+					const parent = parentNumber(entry);
+					if (parent !== undefined) signal(parent, entry.number);
+				}
 				updateEntry(id, entry, child);
 				entries[i] = entry;
 			}
@@ -446,7 +749,7 @@ export function createTasksView() {
 		},
 		trackChild(job: string, sdk: Control & { parentId: string }) {
 			const entries = tasks.get(job);
-			const parent = entries?.find(entry => entry.sdk?.id === sdk.parentId);
+			const parent = entries?.find(entry => entry?.sdk?.id === sdk.parentId);
 			if (!entries || !parent) throw new Error("Parent task is no longer active.");
 			let entry: Entry | undefined;
 			return (child: Child) => {
@@ -454,21 +757,28 @@ export function createTasksView() {
 				if (!entry) {
 					entry = { number: next++, parentNumber: parent.number, sdk, child, task: child.task };
 					entries.push(entry);
+					signal(parent.number, entry.number);
 				}
 				updateEntry(job, entry, child);
 				changed();
 			};
 		},
-		finishForeground(id: string) {
+		finishForeground(id: string, preserve = false) {
+			const entries = tasks.get(id);
+			if (!entries) return;
+			publishing.delete(entries);
+			// Results can be finalized in place without another progress update.
+			for (const entry of entries) if (entry) rememberOrigin(entry, entry.child);
+			if (preserve && entries.some(entry => entry !== null)) return;
 			// Only a single native resume can leave a live foreground worker.
-			const entry = tasks.get(id)?.[0];
+			const entry = entries[0];
 			if (entry?.child.terminal && entry.child.resumeId) entry.foreground = true;
 			else if (tasks.delete(id)) changed();
 		},
 		forgetTerminal(terminal: string) {
 			for (const [id, entries] of tasks) {
 				for (const entry of entries) {
-					if (entry.child.terminal !== terminal) continue;
+					if (entry?.child.terminal !== terminal) continue;
 					delete entry.child.terminal;
 					if (entry.foreground) tasks.delete(id);
 				}
@@ -479,9 +789,12 @@ export function createTasksView() {
 			if (tasks.delete(id)) changed();
 		},
 		clear() {
-			for (const entries of tasks.values()) for (const entry of entries) entry.sdk?.controller.abort();
+			for (const entries of tasks.values()) for (const entry of entries) entry?.sdk?.controller.abort();
 			tasks.clear();
+			origins.clear();
 			next = 1;
+			sequence = 0;
+			signals.length = 0;
 			session++;
 			ui = undefined;
 			receipts.length = warnings.length = 0;

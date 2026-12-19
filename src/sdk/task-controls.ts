@@ -37,5 +37,29 @@ export function registerTaskControls(pi: ExtensionAPI, view: () => ReturnType<ty
 			async execute(_id, args) { return run(action, args.target); },
 		}));
 	}
+	if (process.env.PI_LITE_WORKER !== "1") {
+		pi.registerTool(defineTool({
+			name: "subagent_transfer", label: "Transfer SDK task management",
+			description: "Change who manages an SDK task. Only the master can transfer tasks.",
+			parameters: Type.Object({
+				target,
+				leader: Type.Union([Type.Integer({ minimum: 1 }), Type.Null()], {
+					description: "New manager's SDK task number, or null to return management to the master.",
+				}),
+			}, { additionalProperties: false }),
+			async execute(_id, args, signal) {
+				signal?.throwIfAborted();
+				const isTaskNumber = (value: number) => Number.isSafeInteger(value) && value > 0;
+				if (!isTaskNumber(args.target) || (args.leader !== null && !isTaskNumber(args.leader))) {
+					throw new Error("Expected a positive SDK task number for target and a positive SDK task number or null for leader.");
+				}
+				const tasks = view();
+				if (typeof tasks.transfer !== "function") throw new Error("Start a fresh Pi session to transfer SDK tasks.");
+				const details = tasks.transfer(args.target, args.leader);
+				const manager = details.leader === null ? "the master" : `#${details.leader}`;
+				return { content: [{ type: "text", text: `#${details.target} now reports to ${manager}.` }], details };
+			},
+		}));
+	}
 	pi.registerTool(messageTool((args, key) => view().sendMessage(args, key)));
 }

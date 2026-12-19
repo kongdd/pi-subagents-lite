@@ -4,7 +4,8 @@ import { deserialize, serialize } from "node:v8";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AgentConfig } from "../agents/agents.ts";
 import type { ResolvedAgent } from "../dispatch-plan.ts";
-import { openMemberStore } from "./member-store.ts";
+import { openMemberStore, type MemberScope } from "./member-store.ts";
+import { checkpointMessages, type MemberHistory } from "./member-history.ts";
 
 export type Checkpoint = {
 	backend: "sdk" | "json";
@@ -16,6 +17,61 @@ export type Checkpoint = {
 	references?: Set<string>;
 };
 export type ReusePolicy = "auto" | string[];
+
+type SessionMember = { id: string; checkpoint: Checkpoint; metadata: Buffer };
+type ClaimedSessionMember = SessionMember & { token: string };
+
+/** Session-owned completed SDK members. Metadata is opaque and must be validated by its consumer. */
+export function createSessionMemberArchive(path: string, scope: MemberScope) {
+	const store = openMemberStore(path);
+	let closed = false;
+	function encode(member: SessionMember) {
+		if (member.checkpoint.backend !== "sdk" || !(member.checkpoint.references instanceof Set)) {
+			throw new Error("Only reusable SDK checkpoints can be archived as session members");
+		}
+		return { id: member.id, checkpoint: serialize({ version: 1, checkpoint: member.checkpoint }), metadata: member.metadata };
+	}
+	function decode(record: { id: string; checkpoint: Buffer; metadata: Buffer }): SessionMember | undefined {
+		try {
+			const saved = deserialize(record.checkpoint);
+			const checkpoint = saved?.checkpoint as Checkpoint;
+			if (saved?.version !== 1 || checkpoint?.backend !== "sdk" || !Buffer.isBuffer(checkpoint.bytes) ||
+				!(checkpoint.references instanceof Set) || ![...checkpoint.references].every(ref => typeof ref === "string") ||
+				typeof checkpoint.cwd !== "string" || !checkpoint.agent || typeof checkpoint.agent !== "object") return undefined;
+			return { id: record.id, checkpoint, metadata: record.metadata };
+		} catch { return undefined; }
+	}
+	return {
+		list() { return store.listMembers(scope); },
+		readHistory(id: string, metadata: Buffer): MemberHistory {
+			if (closed) return { unavailable: "Archived conversation is unavailable: session closed." };
+			try {
+				const record = store.readMemberCheckpoint(scope, id, metadata);
+				if (record.unavailable === "claimed") return { unavailable: "Archived conversation is claimed; try again after the worker finishes." };
+				if (record.unavailable === "changed") return { unavailable: "This archived conversation has been replaced." };
+				if (!record.checkpoint) return { unavailable: "This archived conversation is missing." };
+				const member = decode({ id, metadata, checkpoint: record.checkpoint });
+				if (member) return { messages: checkpointMessages(member.checkpoint.bytes) };
+			} catch { /* History may be corrupt or the database temporarily unavailable. */ }
+			return { unavailable: "Archived conversation could not be read." };
+		},
+		peek(id: string) {
+			const record = store.peekMember(scope, id);
+			return record && decode(record);
+		},
+		claim(id: string): ClaimedSessionMember | undefined {
+			const record = store.claimMember(scope, id);
+			if (!record) return undefined;
+			const member = decode(record);
+			if (member) return { ...member, token: record.token };
+			store.releaseMember(scope, id, record.token);
+		},
+		save(member: SessionMember) { return store.saveMember(scope, encode(member)); },
+		release(id: string, token: string) { return store.releaseMember(scope, id, token); },
+		replace(id: string, token: string, member: SessionMember) { return store.replaceMember(scope, id, token, encode(member)); },
+		close() { if (!closed) { closed = true; store.close(); } },
+	};
+}
 
 export function taskReferences(task: string) {
 	return new Set(task.match(/(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)+|[a-z]+[A-Z]\w*|[a-zA-Z]+_\w+/g) ?? []);

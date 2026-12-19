@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, type AgentSession } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager, type AgentSession } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import type { ChildProgress } from "../src/view/children-label.ts";
 import register from "../src/index.ts";
 
@@ -185,6 +186,81 @@ export default function (pi) {
 		}
 	}
 }, 20_000);
+
+test("SDK reuse lineage and a running task survive reload into a new module", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-reload-sdk-"));
+	const keys = ["PI_CODING_AGENT_DIR", "HC_TERMINAL_ID", "PI_LITE_WORKER"] as const;
+	const env = keys.map(key => process.env[key]);
+	const manager = { getSessionId: () => "sdk-reload" };
+	const labels: string[] = [];
+	const gate = Promise.withResolvers<void>();
+	let started = false;
+	const instances: { stop: (reason: string) => Promise<void> }[] = [];
+	try {
+		process.env.PI_CODING_AGENT_DIR = root;
+		process.env.HC_TERMINAL_ID = "t7";
+		delete process.env.PI_LITE_WORKER;
+		const models = await ModelRuntime.create({ authPath: join(root, "auth.json"), modelsPath: null, modelsStorePath: join(root, "store.json"), allowModelNetwork: false, refreshOnCreate: false });
+		const fake = fauxProvider({ provider: "offline", models: [{ id: "fixture" }] });
+		models.registerNativeProvider(fake.provider);
+		fake.setResponses([
+			fauxAssistantMessage("first"),
+			async () => { started = true; await gate.promise; return fauxAssistantMessage("second"); },
+			fauxAssistantMessage("third"),
+		]);
+		const ctx = { cwd: root, mode: "tui", hasUI: true, ui: { notify() {} }, model: fake.getModel(), modelRegistry: new ModelRegistry(models), sessionManager: manager };
+		function instance(registerExtension: typeof register) {
+			const tools: Record<string, any> = {}, events: Record<string, Function> = {};
+			registerExtension({
+				on(name: string, handler: Function) { events[name] = handler; },
+				registerTool(tool: any) { tools[tool.name] = tool; },
+				registerCommand() {}, appendEntry() {}, sendMessage() {},
+				async exec(_command: string, args: string[]) { labels.push(args[2].slice("gitui.children=".length)); return { code: 0 }; },
+			} as any);
+			return {
+				start: (reason: string) => events.session_start({ reason }, ctx),
+				stop: (reason: string) => events.session_shutdown({ reason }, ctx),
+				run: (args: object) => tools.subagent.execute("call", args, undefined, undefined, ctx),
+				status: async (id: string, taskIndex?: number) => (await tools.subagent_status.execute("status", { id, taskIndex })).details,
+			};
+		}
+		const a = instance(register);
+		instances.push(a);
+		await a.start("startup");
+		const first = (await a.run({ agent: "worker", task: "检查 menu.js" })).content[0].text.split(": ")[1];
+		await until(async () => (await a.status(first)).status === "completed");
+		const firstId = (await a.status(first, 0)).resumeId;
+		const second = (await a.run({ agent: "worker", task: "修改 menu.js" })).content[0].text.split(": ")[1];
+		await until(() => started);
+		await a.stop("reload");
+		const { default: nextRegister } = await import("../src/index.ts?reload-sdk-test");
+		const b = instance(nextRegister);
+		instances.push(b);
+		await b.start("reload");
+		expect((await b.status(second)).status).toBe("running");
+		gate.resolve();
+		await until(async () => (await b.status(second)).status === "completed");
+		const secondResult = await b.status(second, 0);
+		expect(secondResult.reusedFrom).toBe(firstId);
+		const third = (await b.run({ resume: secondResult.resumeId, task: "继续" })).content[0].text.split(": ")[1];
+		await until(async () => (await b.status(third)).status === "completed");
+		await until(() => {
+			const rows = labels.at(-1) && JSON.parse(labels.at(-1)!).children;
+			return rows?.length === 3 && rows.every((row: ChildProgress) => row.status === "completed");
+		});
+		const rows = JSON.parse(labels.at(-1)!).children as ChildProgress[];
+		expect(rows.map(({ n, status, reusedFrom }) => ({ n, status, ...(reusedFrom !== undefined && { reusedFrom }) }))).toEqual([
+			{ n: 1, status: "completed" }, { n: 2, status: "completed", reusedFrom: 1 }, { n: 3, status: "completed", reusedFrom: 1 },
+		]);
+		expect(labels.join()).not.toContain(firstId);
+		expect(labels.join()).not.toContain(secondResult.resumeId);
+	} finally {
+		gate.resolve();
+		for (const item of instances) await item.stop("quit");
+		keys.forEach((key, i) => { if (env[i] === undefined) delete process.env[key]; else process.env[key] = env[i]; });
+		rmSync(root, { recursive: true, force: true });
+	}
+});
 
 test("only a reload of the same manager adopts jobs, at most once", async () => {
 	const manager = { getSessionId: () => "same-id" };
