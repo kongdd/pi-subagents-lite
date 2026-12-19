@@ -1,4 +1,4 @@
-export type SdkControlAction = "status" | "cancel" | "steer" | "room" | "role" | "say" | "moderate";
+export type SdkControlAction = "status" | "cancel" | "cancel-dead" | "steer" | "interrupt" | "pause" | "continue" | "room" | "role" | "say" | "moderate";
 
 export interface SdkControlRequest {
 	action: SdkControlAction;
@@ -18,7 +18,11 @@ export interface SdkControlData {
 	contextPercent?: number;
 	answer?: string;
 	model?: string;
+	activeModel?: string;
+	nextModel?: string;
+	quotaPaused?: boolean;
 	canSteer?: boolean;
+	flow?: "running" | "pausing" | "paused" | "interrupting";
 	repeated?: boolean;
 	instructions?: { index: number; text: string; state: "queued" | "delivered" | "missed" }[];
 	history?: import("@earendil-works/pi-ai").Message[];

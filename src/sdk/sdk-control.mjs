@@ -6,8 +6,8 @@ import { createConnection, createServer } from "node:net";
 import { stripVTControlCharacters } from "node:util";
 
 const validId = value => typeof value === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(value);
-const payloadActions = new Set(["steer", "room", "role", "say", "moderate"]);
-const validAction = value => value === "status" || value === "cancel" || payloadActions.has(value);
+const payloadActions = new Set(["steer", "interrupt", "room", "role", "say", "moderate"]);
+const validAction = value => value === "status" || value === "cancel" || value === "cancel-dead" || value === "pause" || value === "continue" || payloadActions.has(value);
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const maxRequest = 64 * 1024;
 const maxReply = 512 * 1024;
@@ -99,7 +99,10 @@ function publicCommand(action, id, data) {
 	if (!validId(data?.status)) return null;
 	const head = { id, status: data.status };
 	if (typeof data.error === "string") return { ...head, error: preview(data.error, 512) };
-	if (action !== "room") return data.ok === true ? { ...head, ok: true } : { ...head, error: action === "steer" ? "Invalid instruction reply" : "Invalid discussion reply" };
+	if (action !== "room") {
+		const command = ["steer", "interrupt", "pause", "continue"].includes(action);
+		return data.ok === true ? { ...head, ok: true } : { ...head, error: command ? "Invalid instruction reply" : "Invalid discussion reply" };
+	}
 	const room = publicRoom(data.room);
 	return room ? { ...head, room } : { ...head, error: "Invalid room snapshot" };
 }
@@ -124,7 +127,10 @@ function activity(data) {
 		const parts = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
 		const text = [];
 		for (const part of parts) {
-			if (assistant && part.type === "toolCall") calls.push({ index, turn, id: part.id, name: part.name });
+			if (assistant && part.type === "toolCall") {
+				const command = part.name === "bash" ? part.arguments?.command : undefined;
+				calls.push({ index, turn, id: part.id, name: part.name, command });
+			}
 			if (part.type === "text" && part.text?.trim()) text.push(part.text);
 		}
 		if (text.length) messages.push({ index, role: message.role, text });
@@ -138,20 +144,25 @@ function activity(data) {
 
 	// Keep even escaped JSON under maxReply. Report totals so a partial history is explicit.
 	const pending = data.status === "running" ? "running" : "unknown";
-	const tools = calls.slice(-256).map(({ index, turn, id, name }) => ({
+	const tools = calls.slice(-256).map(({ index, turn, id, name, command }, i, recent) => ({
 		index, turn, name: preview(name, 128), status: results.get(id) ?? pending,
+		command: preview(command, i >= recent.length - 12 ? 2048 : 160, true),
 	}));
 	const chats = messages.slice(-48).map(({ index, role, text, delivery }) => ({
 		index, role, delivery, text: preview(text.join("\n"), 3072, true),
 	}));
-	return { model: preview(model, 256), tools, chats, toolCount: calls.length, chatCount: messages.length };
+	return {
+		model: preview(data.activeModel || model, 256), nextModel: preview(data.nextModel, 256) ?? "",
+		quotaPaused: data.quotaPaused === true, tools, chats, toolCount: calls.length, chatCount: messages.length,
+	};
 }
 
-// Never serialize a child object, tool arguments, raw messages or error stacks.
+// Only expose the bounded Bash preview, never raw argument objects, results or error stacks.
 function publicResult(action, id, data) {
-	if (payloadActions.has(action)) return publicCommand(action, id, data);
+	if (action !== "status" && action !== "cancel" && action !== "cancel-dead") return publicCommand(action, id, data);
 	if (!validId(data?.status)) return null;
-	if (action === "cancel") return { id, status: data.status };
+	if (action === "cancel-dead" && typeof data.error === "string") return { id, status: data.status, error: preview(data.error, 512) };
+	if (action === "cancel" || action === "cancel-dead") return { id, status: data.status };
 	return {
 		id, status: data.status,
 		parentId: validId(data.parentId) ? data.parentId : undefined,
@@ -162,6 +173,7 @@ function publicResult(action, id, data) {
 		contextPercent: Number.isFinite(data.contextPercent) ? data.contextPercent : undefined,
 		answer: preview(data.answer, 4096),
 		canSteer: data.canSteer === true, repeated: data.repeated === true,
+		flow: ["running", "pausing", "paused", "interrupting"].includes(data.flow) ? data.flow : undefined,
 		...activity(data),
 	};
 }

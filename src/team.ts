@@ -3,6 +3,7 @@ import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import type { AgentConfig } from "./agents/agents.ts";
+import type { LiveModel } from "./sdk/live-model.ts";
 import { getResultOutput, type SingleResult, truncateModelOutput } from "./results.ts";
 import type { createTasksView } from "./view/tasks-view.ts";
 
@@ -88,6 +89,7 @@ function teamTool(manager: Member, parentId: string, launch: Launch): ToolDefini
 
 export interface TeamSeat {
 	taskId: string;
+	liveModel?: LiveModel;
 	parentId?: string;
 	delegations?: Delegation[];
 	tool?: ToolDefinition;
@@ -97,17 +99,20 @@ type Dispatch = (
 	agent: AgentConfig, task: string, seat: TeamSeat, signal: AbortSignal, update: (child: SingleResult) => void,
 ) => Promise<SingleResult>;
 
+type Report = (link: Delegation, result: SingleResult) => void;
+
 // The entire tree belongs to one job. Only the direct caller receives the tool result.
 export function startTeam(
-	leader: Member, taskId: string, job: string, view: ReturnType<typeof createTasksView>, dispatch: Dispatch,
+	leader: Member, taskId: string, job: string, view: ReturnType<typeof createTasksView>, dispatch: Dispatch, report?: Report,
 ): TeamSeat {
 	const delegations: Delegation[] = [];
 	const launch: Launch = async (member, task, signal, link) => {
 		const { id, parentId } = link;
 		const controller = new AbortController();
 		const childSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-		const update = view.trackChild(job, { id, parentId, member: member.name, controller });
-		const seat = { taskId: id, parentId, tool: teamTool(member, id, launch) };
+		const liveModel: LiveModel = {};
+		const update = view.trackChild(job, { id, parentId, member: member.name, controller, liveModel });
+		const seat = { taskId: id, parentId, liveModel, tool: teamTool(member, id, launch) };
 		delegations.push(link);
 		const result = await dispatch(member.agent, task, seat, childSignal, update);
 		link.status = result.status;
@@ -116,6 +121,7 @@ export function startTeam(
 		// The visible child row is terminal from here on, so dropping messages also disables
 		// steering and repeated-tool warnings for it.
 		update({ ...result, messages: [], summary: output.slice(0, 4096) });
+		report?.(link, result);
 		if (result.status !== "completed") throw new Error(`${link.name} ${result.status}: ${output}`);
 		return output;
 	};

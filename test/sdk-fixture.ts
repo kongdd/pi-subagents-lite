@@ -33,7 +33,7 @@ export async function fixture(maxConcurrency?: number) {
 	const fake = fauxProvider({ provider: "offline", models: [{id: "fixture"}] });
 	runtime.registerNativeProvider(fake.provider);
 	const tools: Record<string, any> = {}, handlers: Record<string, Function[]> = {}, commands: Record<string, any> = {};
-	const labels: any[] = [], notices: string[] = [];
+	const labels: any[] = [], notices: string[] = [], sent: { customType: string; content: string; display: boolean; options: unknown }[] = [];
 	const ctx = {
 		cwd: root, mode: "tui", hasUI: true, ui: {
 			notify: (message: string) => notices.push(message),
@@ -46,7 +46,10 @@ export async function fixture(maxConcurrency?: number) {
 		on(name: string, handler: Function) { (handlers[name] ??= []).push(handler); },
 		registerTool(tool: any) { tools[tool.name] = tool; },
 		registerCommand(name: string, command: any) { commands[name] = command; },
-		sendMessage() {}, appendEntry() {},
+		sendMessage(message: { customType: string; content: string; display: boolean }, options: unknown) {
+			sent.push({ customType: message.customType, content: message.content, display: message.display, options });
+		},
+		appendEntry() {},
 		async exec(command: string, args: string[]) {
 			assertLabel(command, args);
 			const value = args[2].slice("gitui.children=".length);
@@ -61,11 +64,18 @@ export async function fixture(maxConcurrency?: number) {
 	}
 	for (const start of handlers.session_start) await start({reason: "startup"}, ctx);
 	return {
-		fake, labels, notices, root,
+		fake, runtime, labels, notices, sent, root,
+		control: (action: string, args: object) => tools[`subagent_${action}`].execute("test", args, undefined, undefined, ctx),
+		models: async (args: object = {}) => (await tools.subagent_model.execute("models", args, undefined, undefined, ctx)).content[0].text as string,
+		changeModel: async (target: string, model: string) =>
+			(await tools.subagent_changeModel.execute("change", { target, model }, undefined, undefined, ctx)).content[0].text as string,
+		taskModel: (text: string) => commands.taskmodel.handler(text, ctx),
 		run: (args: object) => tools.subagent.execute("call", args, undefined, undefined, ctx),
 		status: async (id: string, taskIndex?: number) => (await tools.subagent_status.execute("status", { id, taskIndex })).details,
 		cancel: (id: string) => tools.subagent_status.execute("cancel", { id, cancel: true }),
 		command: (text: string) => commands.tasks.handler(text, ctx),
+		killAgents: (text: string, confirm = ctx.ui.confirm) =>
+			commands.killagents.handler(text, { ...ctx, ui: { ...ctx.ui, confirm } }),
 		async close() {
 			for (const stop of handlers.session_shutdown) await stop({reason: "quit"});
 			for (const key of ["PI_CODING_AGENT_DIR","HC_TERMINAL_ID","PI_LITE_WORKER"]) {

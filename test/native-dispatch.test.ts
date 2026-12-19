@@ -14,6 +14,10 @@ async function until<T>(read: () => T | Promise<T>): Promise<NonNullable<T>> {
 	throw new Error("Timed out waiting for dispatch fixture");
 }
 
+async function settle() {
+	for (let i = 0; i < 3; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
 type FixtureEvent<E = WorkerEvent> = E extends WorkerEvent ? Omit<E, "id"> & { id?: E["id"] } : never;
 
 async function fixture(run: (value: ReturnType<typeof harness>) => Promise<void>) {
@@ -102,7 +106,7 @@ function harness(cwd: string) {
 				return { code: 0 };
 			},
 			sendMessage({ content }: { content: string }, options: unknown) {
-				expect(options).toEqual({ triggerTurn: true, deliverAs: "followUp" });
+				expect(options).toEqual({ triggerTurn: true, deliverAs: "steer" });
 				messages.push({ runner, text: content });
 			},
 		} as any, {
@@ -339,5 +343,60 @@ test("chain forwards native output, cancellation waits for the matching result, 
 			`Subagent ${id} #1 (native): completed — evidence`,
 			`Subagent ${id} #2 (native): aborted — Canceled by fixture`,
 		]);
+	});
+});
+
+test("completion notifications merge inside one event-loop turn and are never repeated", async () => {
+	await fixture(async ({ runners: [master], workers, messages }) => {
+		await master.start();
+		const id = await master.dispatch({ tasks: [params, params] });
+		await until(() => workers.length === 2 && workers.every((worker) => worker.commands.length === 1));
+		const [first, second] = workers;
+		first.event({ type: "result", status: "completed", text: "First answer" });
+		second.event({ type: "result", status: "failed", text: "Worker failed" });
+		await settle();
+		const lines = () => messages.flatMap(({ text }) => text.split("\n"));
+		expect(messages).toHaveLength(1);
+		expect(lines()).toHaveLength(2);
+		expect(lines().find((line) => line.includes(`Subagent ${id} #1 `)))
+			.toStartWith(`Subagent ${id} #1 (native): completed — First answer`);
+		expect(lines().find((line) => line.includes(`Subagent ${id} #2 `)))
+			.toStartWith(`Subagent ${id} #2 (native): failed — Worker failed`);
+
+		// Replaying terminal events for finished children stays silent.
+		first.event({ type: "result", status: "completed", text: "First answer" });
+		second.event({ type: "result", status: "failed", text: "Worker failed" });
+		await settle();
+		expect(messages).toHaveLength(1);
+		expect(lines()).toHaveLength(2);
+	});
+});
+
+test("parallel children notify on success or failure without waiting for slower siblings", async () => {
+	await fixture(async ({ runners: [master], workers, messages }) => {
+		await master.start();
+		const id = await master.dispatch({ tasks: [params, params, params] });
+		await until(() => workers.length === 3 && workers.every((worker) => worker.commands.length === 1));
+		const [fast, failing, slow] = workers;
+		for (const worker of workers) worker.event({ type: "accepted" });
+		const lines = () => messages.flatMap(({ text }) => text.split("\n"));
+
+		fast.event({ type: "result", status: "completed", text: "Fast answer" });
+		await until(() => lines().some((line) => line.includes("Fast answer")));
+		expect((await master.status({ id, taskIndex: 2 })).status).toBe("running");
+
+		failing.event({ type: "result", status: "failed", text: "Broken child" });
+		await until(() => lines().some((line) => line.includes("Broken child")));
+		expect((await master.status({ id, taskIndex: 2 })).status).toBe("running");
+
+		slow.event({ type: "result", status: "completed", text: "Slow answer" });
+		await until(async () => (await master.status({ id })).status !== "running");
+		expect((await master.status({ id })).status).toBe("failed");
+		expect(lines().find((line) => line.includes(`Subagent ${id} #1 `)))
+			.toStartWith(`Subagent ${id} #1 (native): completed — Fast answer`);
+		expect(lines().find((line) => line.includes(`Subagent ${id} #2 `)))
+			.toStartWith(`Subagent ${id} #2 (native): failed — Broken child`);
+		expect(lines().find((line) => line.includes(`Subagent ${id} #3 `)))
+			.toStartWith(`Subagent ${id} #3 (native): completed — Slow answer`);
 	});
 });

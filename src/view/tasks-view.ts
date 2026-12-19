@@ -3,6 +3,10 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { createChildrenLabel, type ChildProgress } from "./children-label.ts";
 import { inboxes } from "../sdk/instructions.ts";
+import { taskFlows } from "../sdk/task-flow.ts";
+import { createTaskMail } from "../sdk/task-mail.ts";
+import type { LiveModel } from "../sdk/live-model.ts";
+import { modelReference } from "../agents/agents.ts";
 
 type Child = {
 	agent: string;
@@ -10,6 +14,9 @@ type Child = {
 	task: string;
 	status: string;
 	terminal?: string;
+	lastActivity?: number;
+	activeTools?: boolean;
+	waitingForAuthorization?: boolean;
 	contextPercent?: number;
 	resumeId?: string;
 	action?: string;
@@ -23,13 +30,14 @@ type Control = {
 	parentId?: string;
 	member?: string;
 	controller: AbortController;
+	liveModel?: LiveModel;
 	room?: string;
 	seat?: number;
 	avatar?: string;
 	discussion?: Discussion;
 };
 type Instruction = { index: number; text: string; state: "queued" | "delivered" | "missed" };
-type Entry = {
+export type Entry = {
 	instructions?: Instruction[];
 	sdk?: Control;
 	number: number;
@@ -42,6 +50,17 @@ type Entry = {
 	warned?: boolean;
 	foreground?: boolean;
 };
+
+function canCancel(entry: Entry): entry is Entry & { sdk: Control } {
+	return !!entry.sdk && !entry.sdk.controller.signal.aborted &&
+		(entry.child.status === "running" || entry.child.status === "pending");
+}
+
+function cancel(entry: Entry) {
+	if (!canCancel(entry)) return;
+	entry.sdk.controller.abort();
+	return { status: "canceling" };
+}
 
 function repeatedCalls(messages: Message[]) {
 	let previous: string | undefined;
@@ -106,7 +125,7 @@ function elapsed({ started, ended }: Entry) {
 function taskLine(entry: Entry) {
 	const { number, child } = entry;
 	const parent = entry.parentNumber ? ` ← #${entry.parentNumber}` : "";
-	return `#${number}${parent} ${short(entry.sdk?.member ?? child.agent, 40)} | ${short(child.task, 80)} | ${child.status} | ${childAction(child)} | ${elapsed(entry)}`;
+	return `#${number}${parent} ${short(entry.sdk?.member ?? child.agent, 40)} | ${short(child.task, 80)} | ${activeFlow(entry)?.state ?? child.status} | ${childAction(child)} | ${elapsed(entry)}`;
 }
 
 const validRoomId = /^[a-zA-Z0-9_-]{1,100}$/;
@@ -126,7 +145,13 @@ function seatMeta(sdk?: Control) {
 	};
 }
 
-function steer(entry: Entry, payload: unknown) {
+function activeFlow(entry: Entry) {
+	if (canCancel(entry) && entry.child.status === "running" && !entry.sdk.room && !entry.sdk.liveModel?.wake) {
+		return taskFlows.get(entry.child);
+	}
+}
+
+function steer(entry: Entry, payload: unknown, interrupt = false) {
 	const { child, sdk } = entry;
 	const { status } = child;
 	const send = inboxes.get(child);
@@ -140,15 +165,16 @@ function steer(entry: Entry, payload: unknown) {
 
 	// The socket deadline is shorter than a model turn. Keep the actual receipt
 	// with this task; queuing an instruction is not proof of its delivery.
+	if (interrupt && !activeFlow(entry)) return { status, error: "Task cannot be interrupted." };
 	const note: Instruction = { index: child.messages.length, text: payload.text.trim(), state: "queued" };
 	try {
-		const receipt = send(note.text);
+		const receipt = interrupt ? activeFlow(entry)?.interrupt(note.text) : send(note.text);
 		if (!receipt) return { status, error: "Delivery receipt unavailable" };
 		(entry.instructions ??= []).push(note);
 		void receipt.then(ok => { note.state = ok ? "delivered" : "missed"; }, () => { note.state = "missed"; });
 		return { status, ok: true };
-	} catch {
-		return { status, error: "Instruction could not be queued. Check the task's instruction limit." };
+	} catch (error) {
+		return { status, error: error instanceof Error ? error.message : "Instruction could not be queued." };
 	}
 }
 
@@ -164,17 +190,26 @@ export function createTasksView() {
 		}
 	}
 	const tasks = new Map<string, Entry[]>();
+	const allEntries = () => [...tasks.values()].flat();
+	const sendMessage = createTaskMail(allEntries);
 	let next = 1;
 	let session = 0;
 	let label: ReturnType<typeof createChildrenLabel> | undefined;
 	const priority = (child: Child) => child.status === "running" ? 2 : child.status === "pending" ? 1 : 0;
 	const visible = () => {
 		let sdk = 0, other = 0;
-		return [...tasks.values()].flat()
+		return allEntries()
 			.filter(({ sdk, child }) => sdk || child.terminal || child.status === "running" || child.status === "pending")
 			.sort((a, b) => priority(b.child) - priority(a.child) || b.number - a.number)
 			.filter(entry => entry.sdk ? ++sdk <= SDK_LABEL_LIMIT : ++other <= LABEL_CHILD_LIMIT)
 			.sort((a, b) => a.number - b.number);
+	};
+	const protectedFromCleanup = (entry: Entry) => {
+		if (!canCancel(entry)) return false;
+		const flow = taskFlows.get(entry.child);
+		return entry.child.status === "pending" || !!entry.sdk.room || !!entry.sdk.liveModel?.wake ||
+			!!entry.child.activeTools || !!entry.child.waitingForAuthorization ||
+			flow?.state === "paused" || flow?.state === "pausing";
 	};
 	const progress = (entry: Entry): ChildProgress => ({
 		n: entry.number,
@@ -188,6 +223,8 @@ export function createTasksView() {
 		action: entry.ended === undefined ? childAction(entry.child, labelPreview) : "Idle",
 		turns: entry.child.usage.turns,
 		elapsed: elapsed(entry),
+		lastActivity: entry.ended ?? entry.child.lastActivity,
+		...(protectedFromCleanup(entry) && { protectedFromCleanup: true as const }),
 		terminal: entry.child.terminal,
 		contextPercent: entry.child.contextPercent,
 	});
@@ -208,20 +245,46 @@ export function createTasksView() {
 		else if (child.status !== "pending") entry.ended ??= now;
 	}
 	function control({ action, id, payload }: { action: string; id: string; payload?: unknown }) {
-		const entry = [...tasks.values()].flat().find(entry => entry.sdk?.id === id);
+		const entry = allEntries().find(entry => entry.sdk?.id === id);
 		if (!entry?.sdk) return;
 		const { child, sdk } = entry;
-		if (action === "cancel") {
-			if (sdk.controller.signal.aborted || (child.status !== "running" && child.status !== "pending")) return;
-			sdk.controller.abort();
-			return { status: "canceling" };
+		if (action === "cancel") return cancel(entry);
+		if (action === "cancel-dead") {
+			const entries = allEntries();
+			const descendants = new Set([id]);
+			let size: number;
+			do {
+				size = descendants.size;
+				for (const other of entries) if (other.sdk?.parentId && descendants.has(other.sdk.parentId)) descendants.add(other.sdk.id);
+			} while (size !== descendants.size);
+			const risk = entries.some(other => other !== entry && other.sdk && descendants.has(other.sdk.id) && canCancel(other));
+			const last = child.lastActivity;
+			if (!canCancel(entry) || protectedFromCleanup(entry) || risk || !Number.isFinite(last) || Date.now() - last! <= 15 * 60_000) {
+				return { status: child.status, error: "Task is not eligible for dead-task cleanup." };
+			}
+			return cancel(entry);
 		}
-		if (action === "steer") return steer(entry, payload);
+		if (action === "steer" || action === "interrupt") return steer(entry, payload, action === "interrupt");
+		if (action === "pause" || action === "continue") {
+			const flow = activeFlow(entry);
+			if (!flow) return { status: child.status, error: "Task does not support this action." };
+			try {
+				if (action === "pause") flow.pause();
+				else flow.resume();
+				label?.changed();
+				return { status: child.status, ok: true };
+			} catch (error) {
+				return { status: child.status, error: error instanceof Error ? error.message : "Task control failed." };
+			}
+		}
 		if (action === "status") {
 			const message = child.messages.findLast(m => m.role === "assistant");
 			const answer = message?.content.flatMap(p => p.type === "text" ? [p.text] : []).join("\n");
 			return {
 				...progress(entry), model: child.model, history: child.messages, instructions: entry.instructions,
+				activeModel: sdk.liveModel?.current,
+				nextModel: canCancel(entry) && sdk.liveModel?.next ? modelReference(sdk.liveModel.next) : undefined,
+				quotaPaused: !!sdk.liveModel?.wake, flow: activeFlow(entry)?.state,
 				canSteer: child.status === "running" && !sdk.controller.signal.aborted && inboxes.has(child),
 				repeated: entry.warned === true,
 				answer: stripTerminalSequences((answer || child.summary || "").slice(0, 4096)),
@@ -243,11 +306,58 @@ export function createTasksView() {
 			return { status: child.status, error: "Discussion control failed" };
 		}
 	}
+	function manage(action: string, target: number | string, text?: string) {
+		const raw = String(target).trim();
+		if (!/^[1-9]\d*(?:\s+[1-9]\d*)*$/.test(raw)) throw new Error("Expected SDK task numbers.");
+		const numbers = new Set(raw.split(/\s+/).map(Number));
+		const selected = allEntries().filter(canCancel).filter(e => numbers.has(e.number) && !e.sdk.room);
+		if (selected.length !== numbers.size) throw new Error("Not all task numbers are active ordinary SDK tasks.");
+		if (action === "cancel") {
+			for (const entry of selected) cancel(entry);
+			return `Cancellation requested: #${[...numbers].join(", #")}.`;
+		}
+		if (selected.length !== 1) throw new Error("Select exactly one SDK task.");
+		const entry = selected[0];
+		const reply = control({ action, id: entry.sdk.id, payload: text === undefined ? undefined : { text } });
+		if (!reply || "error" in reply) throw new Error(String(reply?.error ?? "Task is unavailable."));
+		const state = action === "steer" || action === "interrupt" ? "queued; delivery not yet confirmed" : activeFlow(entry)?.state;
+		return `#${entry.number} ${action}: ${state}.`;
+	}
+
+	async function killAgents(args: string, ctx: ExtensionContext) {
+		const input = args.trim();
+		const active = allEntries().filter(canCancel);
+		if (!active.length) return ctx.ui.notify("No active SDK tasks.", "info");
+		const line = ({ number, sdk, child, task }: Entry) =>
+			`#${number} ${labelPreview(sdk?.member ?? child.agent, 40)} | ${child.status} | ${labelPreview(task, 80)}`;
+		if (!input) return ctx.ui.notify(active.map(line).join("\n"), "info");
+		if (!ctx.hasUI) return ctx.ui.notify("Cancellation requires confirmation.", "warning");
+
+		let targets = active;
+		if (input !== "all") {
+			if (!/^[1-9]\d*(?:\s+[1-9]\d*)*$/.test(input)) return ctx.ui.notify("Usage: /killagents [N ... | all]", "warning");
+			const numbers = new Set(input.split(/\s+/).map(Number));
+			targets = active.filter(entry => numbers.has(entry.number));
+			if (targets.length !== numbers.size) return ctx.ui.notify("Not all numbers are active SDK tasks. Nothing canceled.", "warning");
+		}
+
+		const preview = targets.slice(0, 6).map(line);
+		if (targets.length > preview.length) preview.push(`… and ${targets.length - preview.length} more`);
+		preview.push("Includes descendants. Canceling a seat ends its discussion. Later chain steps may be skipped.");
+		const origin = api;
+		if (!await ctx.ui.confirm(`Cancel ${targets.length} SDK task(s)?`, preview.join("\n")) || api !== origin) return;
+
+		// Task numbers can be reused after a session switch. Only act on the confirmed entries.
+		const selected = new Set<Entry>(targets);
+		let count = 0;
+		for (const entry of allEntries()) if (selected.has(entry) && cancel(entry)) count++;
+		ctx.ui.notify(`Cancellation requested for ${count} SDK task(s).`, "info");
+	}
 	const changed = () => label?.changed();
 	const command = {
 		description: "List subagents, show usage (/tasks N), or steer or resume a worker (/tasks N text)",
 		handler: async (args, ctx, resume?: (id: string, task: string) => Promise<void>) => {
-			const entries = [...tasks.values()].flat();
+			const entries = allEntries();
 			if (!args.trim()) return ctx.ui.notify(entries.map(taskLine).join("\n") || "No subagent tasks.", "info");
 			const match = /^([1-9]\d*)(?:\s+([\s\S]+))?$/.exec(args.trim());
 			if (!match) return ctx.ui.notify("Usage: /tasks [number [instruction]]", "warning");
@@ -293,6 +403,13 @@ export function createTasksView() {
 	} satisfies Parameters<ExtensionAPI["registerCommand"]>[1];
 	return {
 		command,
+		killAgents,
+		manage,
+		sendMessage,
+		modelTargets() {
+			return allEntries().filter(canCancel).flatMap(({ number, sdk, child }) =>
+				sdk.liveModel ? [{ n: number, agent: labelPreview(sdk.member ?? child.agent, 40), status: taskFlows.get(child)?.state ?? child.status, live: sdk.liveModel }] : []);
+		},
 		attach(pi: ExtensionAPI, ctx?: { mode: ExtensionContext["mode"]; ui?: ExtensionContext["ui"] }) {
 			api = pi;
 			ui = ctx?.ui;
@@ -310,9 +427,10 @@ export function createTasksView() {
 			ui = undefined;
 			return label?.detach();
 		},
-		reference(id: string, taskIndex: number) {
-			const entry = tasks.get(id)?.[taskIndex];
-			if (label && entry) return { taskIndex, n: entry.number, ...(entry.child.terminal && { address: `terminal:${entry.child.terminal}` }) };
+		reference(id: string, taskIndex: number | string) {
+			const entries = tasks.get(id);
+			const entry = typeof taskIndex === "number" ? entries?.[taskIndex] : entries?.find(entry => entry.sdk?.id === taskIndex);
+			if (label && entry) return { taskIndex, n: entry.number, ...(activeFlow(entry) && { flow: activeFlow(entry)?.state }), ...(entry.child.terminal && { address: `terminal:${entry.child.terminal}` }) };
 		},
 		update(id: string, children: Child[], controls?: Control[]) {
 			const entries = tasks.get(id) ?? [];

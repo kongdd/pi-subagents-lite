@@ -18,6 +18,24 @@ test("repeated tool calls alert once per streak without exposing arguments", () 
 	expect(alerts.join()).not.toContain("secret");
 });
 
+test("/killagents validates the full selection and never expands it during confirmation", async () => {
+	const view = createTasksView();
+	const usage = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const child = { agent: "worker", task: "check", status: "running", messages: [], usage };
+	const controls = ["first", "second", "finished", "new"].map(id => ({ id, controller: new AbortController() }));
+	view.update("sdk", [child, child, { ...child, status: "completed" }], controls);
+	view.update("other", [child]);
+	const ctx = { hasUI: true, ui: { notify() {}, confirm: async () => { throw new Error("Invalid request reached confirmation"); } } } as any;
+	for (const input of ["1 3", "1 4", "1 99", "1 all", "1 -2"]) await view.killAgents(input, ctx);
+	ctx.ui.confirm = async () => {
+		view.update("sdk", [child, { ...child, status: "completed" }]);
+		view.update("new", [child], [controls[3]]);
+		return true;
+	};
+	await view.killAgents("all", ctx);
+	expect(controls.map(c => c.controller.signal.aborted)).toEqual([true, false, false, false]);
+});
+
 test("tasks command shows each child's state, action and elapsed time without sending a model message", async () => {
 	const view = createTasksView();
 	const command = view.command;

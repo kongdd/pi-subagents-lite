@@ -95,3 +95,19 @@ test("clearing a job releases only its keys; clearing the session releases all k
 	hook.clear();
 	for (const id of ["a", "b"]) expect(hook.observe(id, 0, child)).toBe(true);
 });
+
+test("nested delegations report by row number and ignore duplicates", () => {
+	const lines: string[] = [];
+	const hook = createChildNotifications((text) => lines.push(text), undefined, (_, id) => id === "nested" ? { n: 3 } : undefined);
+	const result = { agent: "scout", status: "completed", summary: "Finding" } as const;
+	expect(hook.observeNested("job", "nested", "analysis", "worker", { ...result, status: "running" })).toBe(false);
+	expect(hook.observeNested("job", "nested", "analysis", "worker", result)).toBe(true);
+	expect(hook.observeNested("job", "nested", "analysis", "worker", result)).toBe(false);
+	expect(hook.observeNested("job", "unnumbered", "scout", "scout", result)).toBe(true);
+	expect(lines).toEqual([
+		"Subagent job #3 (analysis/worker): completed — Finding",
+		"Subagent job task (scout): completed — Finding",
+	]);
+	hook.clearJob("job");
+	expect(hook.observeNested("job", "nested", "analysis", "worker", result)).toBe(true);
+});

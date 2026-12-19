@@ -291,7 +291,7 @@ test("completion notifies the interactive agent but not after shutdown", async (
   for (let i = 0; i < 100 && notifications.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
   expect(notifications).toHaveLength(1);
   expect(notifications[0].message.content).toBe(`Subagent ${id} task 1 (one): completed — WAIT hello`);
-  expect(notifications[0].options).toEqual({ triggerTurn: true, deliverAs: "followUp" });
+  expect(notifications[0].options).toEqual({ triggerTurn: true, deliverAs: "steer" });
   await tool.execute("shutdown", { agent: "one", task: "WAIT shutdown", background: true }, undefined, undefined, interactive);
   await handlers.session_shutdown({});
   expect(notifications).toHaveLength(1);
@@ -379,20 +379,26 @@ test("invalid foreground parameters return errors", async () => {
   }
 });
 
-test("nearby completions share a notification and include failure reasons", async () => {
+test("concurrent background completions notify once each and include failure reasons", async () => {
   notifications.length = 0;
   const start = async (agent: string) => {
     const result = await tool.execute("batch", { agent, task: "hello", background: true }, undefined, undefined, ctx);
     return result.content[0].text.split(": ")[1];
   };
   const [good, bad] = await Promise.all([start("one"), start("missing")]);
-  for (let i = 0; i < 100 && notifications.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
-  expect(notifications).toHaveLength(1);
-  expect(notifications[0].message.content).toContain(good);
-  expect(notifications[0].message.content).toContain(bad);
+  const lines = () => notifications.flatMap(({ message }) => message.content.split("\n"));
+  for (let i = 0; i < 100 && !lines().some((line: string) => line.includes(good)); i++) await new Promise((resolve) => setTimeout(resolve, 20));
   const failed = (await statusTool.execute("status", { id: bad })).details;
   expect(failed.status).toBe("failed");
-  expect(notifications[0].message.content).toContain(failed.conclusion);
+  for (let i = 0; i < 100 && !lines().some((line: string) => line.includes(bad)); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  const reported = lines();
+  const goodLines = reported.filter((line: string) => line.includes(good));
+  const badLines = reported.filter((line: string) => line.includes(bad));
+  expect(goodLines).toHaveLength(1);
+  expect(goodLines[0]).toBe(`Subagent ${good} task 1 (one): completed — hello`);
+  expect(badLines).toHaveLength(1);
+  expect(badLines[0]).toContain(failed.conclusion);
+  for (const { options } of notifications) expect(options).toEqual({ triggerTurn: true, deliverAs: "steer" });
   await handlers.session_shutdown({});
 });
 
@@ -561,8 +567,9 @@ test("completed history evicts the oldest, reports it, and preserves running job
   const second = await start("missing", big);
   await start("missing", big);
   const oversized = await start("missing", big.repeat(3));
-  for (let i = 0; i < 100 && !notifications.some(n => n.message.content.includes("released results")); i++) await new Promise(r => setTimeout(r, 10));
-  const notices = notifications.map(n => n.message.content).join("\n");
+  const noticeText = () => notifications.map(n => n.message.content).join("\n");
+  for (let i = 0; i < 100 && !(noticeText().includes(`released results for ${first}`) && noticeText().includes(`released results for ${oversized}`)); i++) await new Promise(r => setTimeout(r, 10));
+  const notices = noticeText();
   for (const id of [first, oversized]) {
     expect(notices).toContain(`released results for ${id}`);
     expect((await statusTool.execute("status", { id })).content[0].text).toContain("Unknown job");

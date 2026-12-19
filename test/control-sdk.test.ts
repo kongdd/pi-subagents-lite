@@ -30,7 +30,7 @@ const sendRaw = (path: string, data: string) => new Promise<void>(resolve => {
 	socket.write(data + "\n");
 });
 
-test("status reports the effective model and public text, not tool contents or thinking", async () => {
+test("status reports the effective model and public text, Bash previews but not other arguments, results or thinking", async () => {
 	const session = randomUUID();
 	const history: any[] = [
 		{ role: "system", content: "private system prompt" },
@@ -38,7 +38,7 @@ test("status reports the effective model and public text, not tool contents or t
 		{ role: "assistant", provider: "local", model: "actual", content: [
 			{ type: "thinking", thinking: "private thoughts" }, { type: "text", text: "开始检查" },
 			{ type: "toolCall", name: "read", id: "private1", arguments: { path: "private path" } },
-			{ type: "toolCall", name: "bash", id: "private2", arguments: { command: "private command" } },
+			{ type: "toolCall", name: "bash", id: "private2", arguments: { command: "git status\npwd", env: "private env" } },
 		] },
 		{ role: "toolResult", toolCallId: "private2", isError: true, content: "private error" },
 		{ role: "toolResult", toolCallId: "private1", isError: false, content: "private file" },
@@ -52,7 +52,7 @@ test("status reports the effective model and public text, not tool contents or t
 			model: "local/actual", toolCount: 3, chatCount: 2,
 			tools: [
 				{ turn: 1, name: "read", status: "done" },
-				{ turn: 1, name: "bash", status: "failed" },
+				{ turn: 1, name: "bash", command: "git status\npwd", status: "failed" },
 				{ turn: 2, name: "edit", status: "running" },
 			],
 			chats: [{ role: "user", text: "检查\n文件" }, { role: "assistant", text: "开始检查" }],
@@ -243,6 +243,46 @@ test("room replies validate snapshots and fail safely when oversized", async () 
 			.toEqual({ id: child, status: "running", error: "Invalid discussion reply" });
 	} finally {
 		await control.close();
+	}
+});
+
+test("cancel-dead rechecks activity, protected states and descendants at the core", async () => {
+	const previous = process.env.HC_TERMINAL_ID;
+	const worker = process.env.PI_LITE_WORKER;
+	process.env.HC_TERMINAL_ID = "t8";
+	delete process.env.PI_LITE_WORKER;
+	const writes: string[] = [];
+	const view = createTasksView();
+	view.attach({ async exec(_command: string, args: string[]) {
+		writes.push(args[2].slice("gitui.children=".length));
+		return { code: 0 };
+	} } as any, { mode: "tui" });
+	const usage = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const child = { agent: "worker", task: "test", status: "running", messages: [], usage, lastActivity: Date.now() - 16 * 60_000 };
+	const parent = { id: "parent", controller: new AbortController() };
+	const report = { id: "report", parentId: "parent", controller: new AbortController() };
+	try {
+		view.update("parent", [child], [parent]);
+		view.update("report", [{ ...child, activeTools: true }], [report]);
+		await until(() => writes.length > 0);
+		const label = JSON.parse(writes.at(-1)!);
+		expect(label.children[1]).toMatchObject({ lastActivity: child.lastActivity, protectedFromCleanup: true });
+		await until(async () => { try { return (await lstat(socketDir(label.session, "t8") + "/control")).isSocket(); } catch { return false; } });
+		const request = async (id: string) => JSON.parse((await run("cancel-dead", label.session, id, "t8")).stdout);
+		expect(await request("parent")).toMatchObject({ status: "running", error: expect.any(String) });
+		expect(await request("report")).toMatchObject({ status: "running", error: expect.any(String) });
+		view.update("report", [{ ...child, status: "completed" }]);
+		view.update("parent", [{ ...child, waitingForAuthorization: true }]);
+		expect(await request("parent")).toMatchObject({ error: expect.any(String) });
+		view.update("parent", [{ ...child, lastActivity: Date.now() }]);
+		expect(await request("parent")).toMatchObject({ error: expect.any(String) });
+		view.update("parent", [child]);
+		expect(await request("parent")).toEqual({ id: "parent", status: "canceling" });
+		expect(parent.controller.signal.aborted).toBe(true);
+	} finally {
+		await view.clear();
+		if (previous === undefined) delete process.env.HC_TERMINAL_ID; else process.env.HC_TERMINAL_ID = previous;
+		if (worker === undefined) delete process.env.PI_LITE_WORKER; else process.env.PI_LITE_WORKER = worker;
 	}
 });
 

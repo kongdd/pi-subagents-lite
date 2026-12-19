@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { fixture, until } from "./sdk-fixture.ts";
 
 const ask = (agent: string, task: string) =>
@@ -12,6 +12,8 @@ const lead = { agent: "worker", task: "coordinate", team: [
 	{ agent: "scout", parent: "analysis" },
 	{ agent: "worker", name: "analysis" },
 ] };
+const notificationLines = (f: Awaited<ReturnType<typeof fixture>>) =>
+	f.sent.flatMap(({ content }) => content.split("\n"));
 
 test("three SDK levels: only direct reports, isolated histories and answers returned to the caller", async () => {
 	const f = await fixture(3);
@@ -148,5 +150,129 @@ test("Herdr cancellation follows the selected manager's descendants, not its par
 		expect(result.conclusion).toBe("handled");
 		expect(result.delegations.map((d: any) => d.status)).toEqual(["aborted", "aborted"]);
 		expect((await cli("status", scout.id)).status).toBe("aborted");
+	} finally { gate.resolve(); await f.close(); }
+});
+
+test("background teams notify every nested level once and keep direct parent answers", async () => {
+	const f = await fixture(4);
+	try {
+		const prompts: string[] = [];
+		const replies = [
+			ask("lead", "start"), ask("deputy", "delegate"), ask("check", "inspect"),
+			fauxAssistantMessage([fauxThinking("private reasoning"), fauxText("raw evidence")]),
+			fauxAssistantMessage("deputy finding"), fauxAssistantMessage("lead finding"),
+			fauxAssistantMessage("top level done"),
+		];
+		f.fake.setResponses(replies.map(reply => context => { prompts.push(JSON.stringify(context.messages)); return reply; }));
+		const job = await f.run({
+			agent: "worker", task: "coordinate", team: [
+				{ agent: "worker", name: "lead" },
+				{ agent: "worker", name: "deputy", parent: "lead" },
+				{ agent: "scout", name: "check", parent: "deputy" },
+			],
+		});
+		const id = job.content[0].text.split(": ")[1];
+		await until(async () => (await f.status(id)).status === "completed");
+		const expected = [
+			`Subagent ${id} #4 (check/scout): completed — raw evidence`,
+			`Subagent ${id} #3 (deputy/worker): completed — deputy finding`,
+			`Subagent ${id} #2 (lead/worker): completed — lead finding`,
+			`Subagent ${id} #1 (worker): completed — top level done`,
+		];
+		await until(() => expected.every(line => notificationLines(f).includes(line)));
+		for (const line of expected) expect(notificationLines(f).filter(item => item === line)).toHaveLength(1);
+		expect(notificationLines(f).join("\n")).not.toContain("private reasoning");
+		expect(prompts[4]).toContain("raw evidence");
+		expect(prompts[5]).toContain("deputy finding");
+		expect(prompts[6]).toContain("lead finding");
+	} finally { await f.close(); }
+});
+
+test("concurrent background teams notify each nested member exactly once", async () => {
+	const f = await fixture(4);
+	try {
+		f.fake.setResponses(Array.from({ length: 6 }, () => context => {
+			const last = context.messages.at(-1);
+			const text = JSON.stringify(context.messages);
+			if (last?.role === "toolResult") return fauxAssistantMessage(text.includes("answer A") ? "done A" : "done B");
+			if (text.includes("Task: child A")) return fauxAssistantMessage("answer A");
+			if (text.includes("Task: child B")) return fauxAssistantMessage("answer B");
+			return ask("check", text.includes("Task: manager A") ? "child A" : "child B");
+		}));
+		const tasks = ["A", "B"].map(key => ({
+			agent: "worker", task: `manager ${key}`, team: [{ agent: "scout", name: "check" }],
+		}));
+		const job = await f.run({ tasks, concurrency: 4 });
+		const id = job.content[0].text.split(": ")[1];
+		await until(async () => (await f.status(id)).status === "completed");
+		await until(() => notificationLines(f).filter(line => line.startsWith(`Subagent ${id} `)).length === 4);
+		const lines = notificationLines(f).filter(line => line.startsWith(`Subagent ${id} `));
+		expect(new Set(lines).size).toBe(4);
+		expect(lines.filter(line => line.includes("(check/scout): completed — answer A"))).toHaveLength(1);
+		expect(lines.filter(line => line.includes("(check/scout): completed — answer B"))).toHaveLength(1);
+		expect(lines.some(line => line.includes("(worker): completed — done A"))).toBe(true);
+		expect(lines.some(line => line.includes("(worker): completed — done B"))).toBe(true);
+	} finally { await f.close(); }
+});
+
+test("nested failure notifies once while its manager receives the error result", async () => {
+	const f = await fixture(3);
+	try {
+		let managerContext = "";
+		f.fake.setResponses([
+			ask("lead", "start"), ask("check", "inspect"),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "nested boom" }),
+			context => { managerContext = JSON.stringify(context.messages); return fauxAssistantMessage("handled failure"); },
+			fauxAssistantMessage("wrapped failure"),
+		]);
+		const job = await f.run({
+			agent: "worker", task: "coordinate", team: [
+				{ agent: "worker", name: "lead" },
+				{ agent: "scout", name: "check", parent: "lead" },
+			],
+		});
+		const id = job.content[0].text.split(": ")[1];
+		await until(async () => (await f.status(id)).status === "completed");
+		const line = `Subagent ${id} #3 (check/scout): failed — nested boom`;
+		await until(() => notificationLines(f).includes(line));
+		expect(notificationLines(f).filter(item => item === line)).toHaveLength(1);
+		expect(notificationLines(f).filter(item => item.includes("(worker): completed — wrapped failure"))).toHaveLength(1);
+		expect(managerContext).toContain("nested boom");
+	} finally { await f.close(); }
+});
+
+test("canceling a nested member notifies once and keeps its manager running", async () => {
+	const f = await fixture(3);
+	const gate = Promise.withResolvers<void>();
+	try {
+		let managerContext = "";
+		f.fake.setResponses([
+			ask("lead", "start"), ask("check", "inspect"),
+			async (_, options) => {
+				await Promise.race([gate.promise, new Promise(resolve => options?.signal?.addEventListener("abort", resolve, { once: true }))]);
+				return fauxAssistantMessage("late");
+			},
+			context => { managerContext = JSON.stringify(context.messages); return fauxAssistantMessage("handled cancel"); },
+			fauxAssistantMessage("wrapped cancel"),
+		]);
+		const job = await f.run({
+			agent: "worker", task: "coordinate", team: [
+				{ agent: "worker", name: "lead" },
+				{ agent: "scout", name: "check", parent: "lead" },
+			],
+		});
+		const id = job.content[0].text.split(": ")[1];
+		const label = await until(() => f.labels.at(-1)?.children?.length === 3 &&
+			f.labels.at(-1)?.children?.every((child: any) => child.status === "running") && f.labels.at(-1));
+		const check = label.children.find((child: any) => child.member === "check");
+		await promisify(execFile)("node", [
+			join(import.meta.dir, "../src/sdk/sdk-control.mjs"), "cancel", label.session, check.id, "t99",
+		]);
+		await until(async () => (await f.status(id)).status === "completed");
+		const line = `Subagent ${id} #3 (check/scout): aborted — Subagent was aborted`;
+		await until(() => notificationLines(f).includes(line));
+		expect(notificationLines(f).filter(item => item === line)).toHaveLength(1);
+		expect(notificationLines(f).filter(item => item.includes("(worker): completed — wrapped cancel"))).toHaveLength(1);
+		expect(managerContext).toContain("aborted");
 	} finally { gate.resolve(); await f.close(); }
 });

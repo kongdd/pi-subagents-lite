@@ -38,6 +38,10 @@ export interface SingleResult {
 	terminationSignal?: NodeJS.Signals;
 	step?: number;
 	resumeId?: string;
+	reusedFrom?: string;
+	lastActivity?: number;
+	activeTools?: boolean;
+	waitingForAuthorization?: boolean;
 	resumeUnavailable?: "expired" | "too_large";
 	terminal?: string;
 	contextPercent?: number;

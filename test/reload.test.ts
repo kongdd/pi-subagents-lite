@@ -14,6 +14,10 @@ async function until(check: () => unknown | Promise<unknown>) {
 	throw new Error("Timed out waiting for reload fixture");
 }
 
+async function settle() {
+	for (let i = 0; i < 3; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
 test("Pi reload hands off live JSON workers and retained state across module copies", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-reload-test-"));
 	const agentDir = join(root, "agent");
@@ -131,8 +135,10 @@ export default function (pi) {
 		expect(latest()?.session).toBe(labelSession);
 		expect(latest()?.children.some((child) => child.n <= 2)).toBe(false);
 		expect(completions.filter(({ content }) => content.includes(jobs[0]))).toEqual([
-			expect.objectContaining({ copy: 1, options: { triggerTurn: true, deliverAs: "followUp" } }),
+			expect.objectContaining({ copy: 1, options: { triggerTurn: true, deliverAs: "steer" } }),
 		]);
+		await settle();
+		expect(completions.filter(({ content }) => content.includes(jobs[0]))).toHaveLength(1);
 		expect(notices.filter((line) => line.includes("#2: instruction delivered"))).toHaveLength(1);
 
 		const queued = await start(`GATE ${files[slots + 1]}`);
@@ -196,18 +202,22 @@ test("only a reload of the same manager adopts jobs, at most once", async () => 
 		await a.start("startup");
 		await a.dispatch();
 		await until(async () => (await a.list())[0]?.status === "failed");
+		await until(() => a.notices.length === 1);
+		expect(a.notices[0]).toContain("Unknown agent");
 		await a.stop("reload");
 		await b.start("reload");
-		await Bun.sleep(120);
-		expect(a.notices).toEqual([]);
+		await settle();
+		// A completed job is handed off without being re-announced, and another manager never adopts it.
+		expect(a.notices).toHaveLength(1);
 		expect(b.notices).toEqual([]);
 		expect(await b.list()).toEqual([]);
 		await next.start("reload");
 		await duplicate.start("reload");
 		expect(await next.list()).toHaveLength(1);
 		expect(await duplicate.list()).toEqual([]);
-		await until(() => next.notices.length === 1);
-		expect(next.notices[0]).toContain("Unknown agent");
+		await settle();
+		expect(a.notices).toHaveLength(1);
+		expect(next.notices).toEqual([]);
 		expect(duplicate.notices).toEqual([]);
 		await a.stop("quit");
 		expect(await next.list()).toHaveLength(1);

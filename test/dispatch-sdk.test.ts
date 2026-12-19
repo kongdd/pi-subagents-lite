@@ -1,9 +1,83 @@
 import { expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { join } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { fixture, until } from "./sdk-fixture.ts";
+
+test("reuse claims one matching SDK history; other tasks start fresh", async () => {
+	const f = await fixture(2);
+	try {
+		const task = { agent: "worker", task: "verify" };
+		const answer = (context: any) => fauxAssistantMessage(JSON.stringify(context.messages).includes("prior finding") ? "continued" : "fresh");
+		f.fake.setResponses([fauxAssistantMessage("prior finding"), answer, answer, answer]);
+		const first = await f.run({ ...task, background: false });
+		const id = first.details.results[0].resumeId;
+		expect(typeof id).toBe("string");
+		const follow = { ...task, reuse: ["expired", id] };
+		const other = await f.run({ ...follow, agent: "scout", background: false });
+		expect(other.content[0].text).toContain("fresh");
+		const batch = await f.run({ tasks: [follow, follow], background: false });
+		expect(batch.details.results.filter((r: any) => r.reusedFrom === id)).toHaveLength(1);
+		expect(batch.content[0].text).toContain("continued");
+		expect(batch.content[0].text).toContain("fresh");
+		expect((await f.run({ resume: id, task: "test", reuse: [id] })).details.isError).toBe(true);
+	} finally { await f.close(); }
+});
+
+test("reuse prefers shared code references, then the master's quality order", async () => {
+	const f = await fixture(2);
+	try {
+		f.fake.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("done")));
+		const run = async (task: string, reuse?: string[]) =>
+			(await f.run({ agent: "worker", task, reuse, background: false })).details.results[0];
+		const first = await run("修改 menu.js");
+		const second = (await f.run({ agent: "worker", task: "检查 menu.js 的 openMenu", reuse: false, background: false })).details.results[0];
+		const ids = [first.resumeId, second.resumeId];
+		const match = await run("验证 menu.js 的 openMenu", ids);
+		expect(match.reusedFrom).toBe(second.resumeId);
+		const tie = await run("继续检查 menu.js", [first.resumeId, match.resumeId]);
+		expect(tie.reusedFrom).toBe(first.resumeId);
+	} finally { await f.close(); }
+});
+
+test("default reuse matches relevant history; false forces a fresh task", async () => {
+	const f = await fixture(2);
+	try {
+		f.fake.setResponses(Array.from({ length: 7 }, () => fauxAssistantMessage("done")));
+		const run = async (task: string, reuse?: "auto" | false) =>
+			(await f.run({ agent: "worker", task, reuse, background: false })).details.results[0];
+		const first = await run("检查 src/menu.js");
+		const second = await run("修改 src/menu.js", false);
+		expect(second.reusedFrom).toBeUndefined();
+		expect((await run("修改 docs/menu.js", "auto")).reusedFrom).toBeUndefined();
+		const follow = await run("修改 src/menu.js");
+		expect(follow.reusedFrom).toBe(second.resumeId);
+		expect(follow.reusedFrom).not.toBe(first.resumeId);
+		expect((await run("检查其他工作", "auto")).reusedFrom).toBeUndefined();
+		expect((await run("独立复核 src/menu.js")).reusedFrom).toBeUndefined();
+		expect((await run("修改 src/menu.js", false)).reusedFrom).toBeUndefined();
+	} finally { await f.close(); }
+});
+
+test("rejected project-agent resume leaves its checkpoint available", async () => {
+	const f = await fixture(2);
+	try {
+		const dir = join(f.root, ".pi", "agents");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "project.md"), "---\nname: project\ndescription: project agent\n---\nPrompt\n");
+		f.fake.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("continued")]);
+		const first = await f.run({ agent: "project", agentScope: "project", confirmProjectAgents: false, task: "src/main.ts", background: false });
+		const id = first.details.results[0].resumeId;
+		expect(typeof id).toBe("string");
+		const rejected = await f.run({ resume: id, task: "continue", background: false });
+		expect(rejected.details.isError).toBe(false);
+		expect(rejected.content[0].text).toContain("not approved");
+		const resumed = await f.run({ resume: id, task: "continue", confirmProjectAgents: false, background: false });
+		expect(resumed.details.results[0].status).toBe("completed");
+	} finally { await f.close(); }
+});
 
 const discussion = {
 	topic: "洪峰为何预报偏低？",
@@ -202,6 +276,7 @@ test("Herdr controls cancel only the selected SDK session and /tasks resumes its
 		expect(label.children).toHaveLength(2);
 		const [a,b] = label.children;
 		expect(a.backend).toBe("sdk");
+		expect(a.lastActivity).toBeGreaterThan(0);
 		expect(a.terminal).toBeUndefined();
 		expect(a.id).not.toBe(b.id);
 		const cli = async (action: string, child: any) => JSON.parse((await promisify(execFile)("node", [
@@ -220,6 +295,32 @@ test("Herdr controls cancel only the selected SDK session and /tasks resumes its
 		const next = f.notices.at(-1)!.split(": ")[1];
 		await until(async () => (await f.status(next)).status === "completed");
 		expect((await f.status(next)).conclusion).toBe("resumed");
+	} finally { gate.resolve(); await f.close(); }
+}, 20_000);
+
+test("/killagents previews and cancels only confirmed SDK numbers, including queued work", async () => {
+	const f = await fixture(1);
+	const gate = Promise.withResolvers<void>();
+	try {
+		f.fake.setResponses([async (_, options) => {
+			await Promise.race([gate.promise, new Promise(resolve => options?.signal?.addEventListener("abort", resolve, { once: true }))]);
+			return fauxAssistantMessage("late");
+		}, fauxAssistantMessage("survived")]);
+		const tasks = ["running", "queued", "sibling"].map(task => ({ agent: "scout", task }));
+		const job = await f.run({ tasks });
+		const id = job.content[0].text.split(": ")[1];
+		await until(() => f.fake.state.callCount === 1);
+		await f.killAgents("");
+		expect(f.notices.at(-1)).toContain("#2 scout | pending | queued");
+		await f.killAgents("all"); // The fixture declines confirmation by default.
+		expect((await f.status(id, 0)).status).toBe("running");
+		await f.killAgents("1 2 2", async (_, preview) => {
+			expect(preview).not.toContain("sibling");
+			return true;
+		});
+		await until(async () => (await f.status(id)).status !== "running");
+		expect((await f.status(id)).children.map((child: any) => child.status)).toEqual(["aborted", "skipped", "completed"]);
+		expect(f.fake.state.callCount).toBe(2);
 	} finally { gate.resolve(); await f.close(); }
 }, 20_000);
 

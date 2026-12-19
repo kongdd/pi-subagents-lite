@@ -1,10 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type Message } from "@earendil-works/pi-ai";
-import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { defineTool, ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import type { TaskFlow } from "../src/sdk/task-flow.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runSdkWorker, type SdkWorkerOptions } from "../src/sdk/sdk-worker.ts";
+import { supervise } from "../src/sdk/watchdog.ts";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -159,6 +162,146 @@ test("SDK rejects invalid metadata and reports model failures without a checkpoi
 	expect(fake.state.callCount).toBe(0);
 	fake.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "invalid fixture" })]);
 	expect(await runSdkWorker(options)).toEqual({ status: "failed", errorMessage: "invalid fixture" });
+});
+
+test("a stalled SDK session exits before its single replacement starts", async () => {
+	const { fake, options } = await fixture();
+	const log: string[] = [];
+	fake.setResponses([
+		async (_, config) => {
+			await new Promise<void>(done => config?.signal?.addEventListener("abort", () => done(), { once: true }));
+			log.push("old stopped");
+			return fauxAssistantMessage("stale");
+		},
+		context => {
+			log.push("new started");
+			expect(JSON.stringify(context.messages)).not.toContain("stale");
+			return fauxAssistantMessage("done");
+		},
+	]);
+	const result = await runSdkWorker({ ...options, idleMs: 100, onIdle: text => log.push(text) });
+	expect(result.status).toBe("completed");
+	expect(log).toEqual([expect.stringContaining("Stopping attempt 1"), "old stopped",
+		expect.stringContaining("fresh replacement"), "new started"]);
+	expect(result.checkpoint?.toString()).toContain("done");
+});
+
+test("a second stall fails the task; master cancellation prevents replacement", async () => {
+	for (const cancel of [false, true]) {
+		const { fake, options } = await fixture();
+		const controller = new AbortController();
+		fake.setResponses([1, 2].map(() => async (_, config) => {
+			await new Promise<void>(done => config?.signal?.addEventListener("abort", () => {
+				if (cancel) controller.abort();
+				done();
+			}, { once: true }));
+			return fauxAssistantMessage("late");
+		}));
+		const outcome = await runSdkWorker({ ...options, signal: controller.signal, idleMs: 100, onIdle() {} });
+		expect(outcome.status).toBe(cancel ? "aborted" : "failed");
+		expect(fake.state.callCount).toBe(cancel ? 1 : 2);
+	}
+});
+
+test("silence after a write alerts the master without replaying the task", async () => {
+	const { fake, options, cwd } = await fixture();
+	const release = Promise.withResolvers<void>();
+	const alerts: string[] = [];
+	fake.setResponses([
+		fauxAssistantMessage(fauxToolCall("write", { path: "result.txt", content: "once" }), { stopReason: "toolUse" }),
+		async () => { await release.promise; return fauxAssistantMessage("verified"); },
+	]);
+	const result = await runSdkWorker({
+		...options, agent: { ...options.agent, tools: ["write"] }, idleMs: 100,
+		onIdle(text) { alerts.push(text); release.resolve(); },
+	});
+	expect(result.status).toBe("completed");
+	expect(await Bun.file(join(cwd, "result.txt")).text()).toBe("once");
+	expect(alerts).toEqual([expect.stringContaining("Inspect before intervening"), "SDK progress resumed."]);
+	expect(fake.state.callCount).toBe(2);
+});
+
+test("an uncooperative tool must exit before the interrupt can start another run", async () => {
+	const { fake, options } = await fixture();
+	const started = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	let calls = 0;
+	let flow!: TaskFlow;
+	let exited = false;
+	const tool = defineTool({
+		name: "commit_note", label: "Commit note", description: "Simulate an in-flight write", parameters: Type.Object({}),
+		async execute() {
+			calls++;
+			started.resolve();
+			await gate.promise;
+			exited = true;
+			return { content: [{ type: "text", text: "saved" }], details: {} };
+		},
+	});
+	fake.setResponses([
+		fauxAssistantMessage(fauxToolCall(tool.name, {}), { stopReason: "toolUse" }),
+		ctx => {
+			expect(exited).toBe(true);
+			expect(JSON.stringify(ctx.messages)).toContain("check effects first");
+			return fauxAssistantMessage("checked");
+		},
+	]);
+	const done = runSdkWorker({
+		...options, agent: { ...options.agent, tools: [tool.name] },
+		messageTool: tool, onFlow(value) { flow = value; },
+	});
+	await started.promise;
+	const receipt = flow.interrupt("check effects first");
+	await Bun.sleep(15);
+	expect(flow.state).toBe("interrupting");
+	expect(fake.state.callCount).toBe(1);
+	gate.resolve();
+	expect((await done).status).toBe("completed");
+	expect(await receipt).toBe(true);
+	expect(calls).toBe(1);
+});
+
+test("a paused task is exempt from idle alerts; expired messages never reach the model", async () => {
+	const { fake, options } = await fixture();
+	const alerts: string[] = [];
+	let flow!: TaskFlow;
+	let receipt!: Promise<boolean>;
+	let steer!: Parameters<NonNullable<SdkWorkerOptions["onSteer"]>>[0];
+	fake.setResponses([
+		() => {
+			flow.pause();
+			receipt = steer("not JSON", { expires: 0, expired: false });
+			return read();
+		},
+		ctx => {
+			expect(JSON.stringify(ctx.messages)).not.toContain("not JSON");
+			return fauxAssistantMessage("done");
+		},
+	]);
+	const done = runSdkWorker({
+		...options, idleMs: 100, onIdle(text) { alerts.push(text); },
+		onFlow(value) { flow = value; }, onSteer(send) { steer = send; },
+	});
+	await Bun.sleep(220);
+	expect(flow.state).toBe("paused");
+	expect(alerts).toEqual([]);
+	flow.resume();
+	expect((await done).status).toBe("completed");
+	expect(await receipt).toBe(false);
+});
+
+test("watchdog never aborts a silent active read tool", async () => {
+	const { options } = await fixture();
+	const alerts: string[] = [];
+	const outcome = await supervise({ ...options, idleMs: 30, onIdle: text => alerts.push(text) }, async (attempt, progress) => {
+		progress?.({ type: "tool_execution_start", toolName: "read", toolCallId: "call", args: {} } as any);
+		await Bun.sleep(80);
+		expect(attempt.signal?.aborted).toBe(false);
+		progress?.({ type: "tool_execution_end", toolName: "read", toolCallId: "call" } as any);
+		return { status: "completed" };
+	});
+	expect(outcome.status).toBe("completed");
+	expect(alerts).toEqual([]);
 });
 
 test("SDK respects an explicitly empty tools list", async () => {

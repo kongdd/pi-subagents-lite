@@ -68,7 +68,47 @@ Omit `tools` in agent frontmatter to inherit Pi defaults. Use `tools: []` to dis
 
 All roles run without a turn limit by default. Set `maxTurns` in role frontmatter to a positive integer for a hard turn budget on SDK and JSON workers. For both backends, five consecutive identical tool-call batches alert the master once per streak without stopping the worker. One turn is one model response plus its tool calls. A final answer on the last turn is completed. If more work remains at the limit, the SDK session continues once with a new turn budget. A JSON worker needs a saved session for this continuation. If the continuation also reaches the limit or cannot start, the result is `partial`; use `resume` to continue if available. When a chain stops, unstarted steps are marked `skipped`; the same applies to work canceled before launch. `aborted` means an already started worker was interrupted. This is a turn limit, not a token or wall-time limit.
 
-To continue a completed or partial **SDK or JSON child**, pass `{ "resume": "<resumeId>", "task": "Verify the proposed change", "background": true }` to `subagent`. Foreground results include the ID; for background work inspect the job or subtask with `subagent_status`. The job ID is not a resume ID. Each continuation starts from the saved Pi transcript (including tool results), retains the original role, working directory and model, and receives a fresh turn budget. It does not automatically restart a stopped chain. Checkpoints are immutable and local to the parent session: old IDs can be reused until cleared, evicted, or the session ends. At most 128 checkpoints / 16 MiB total are retained; results report `resumeUnavailable: "too_large"` for oversized transcripts and `"expired"` after checkpoint eviction, rather than offering a stale ID. A frozen result page referencing an evicted checkpoint must be restarted at offset zero. JSON worker session files live in private temporary directories and are removed on normal exit.
+Ordinary SDK `worker` and `scout` dispatches automatically look for a matching checkpoint when `reuse` is omitted. Set `reuse: false` to force a fresh session. Teams, discussions, and recognized independent reviews are excluded from default matching.
+
+For explicit automatic matching, pass `{ "agent": "worker", "task": "Verify src/menu.js", "reuse": "auto" }`: the most shared file paths and code symbols win, newest checkpoint first on ties. No overlap starts fresh. This restores full history; set `reuse: false` for independent review.
+
+For a related SDK follow-up with an explicit shortlist, use `{ "agent": "worker", "task": "Verify the fix", "reuse": ["<preferred resumeId>", "<alternative resumeId>"] }`. List only approved histories of the same work, best verified quality first. Completion alone is not acceptance. Among unused completed ordinary SDK checkpoints matching the directory and agent configuration, the task sharing the most distinct filenames and camelCase or snake_case symbols wins. List order breaks ties, including zero matches. The winner supplies the full history (`reusedFrom`); otherwise a fresh worker starts. Set `reuse` per parallel task or chain step. Set `reuse: false` for new work that must not inherit history. Use `resume` when a fresh worker would be wrong.
+
+To continue a completed or partial **SDK or JSON child**, pass `{ "resume": "<resumeId>", "task": "Verify the proposed change", "background": true }` to `subagent`. Foreground results include the ID; for background work inspect the job or subtask with `subagent_status`. The job ID is not a resume ID. Each continuation starts from the saved Pi transcript (including tool results), retains the original role, working directory and model, and receives a fresh turn budget. It does not automatically restart a stopped chain. Where persistent storage is available, unused completed ordinary SDK checkpoints are archived to private SQLite storage after 15 minutes idle. Another parent session in the same scope can claim an archived checkpoint once. Running tasks marked Dead and canceled tasks are not archived. Job and task IDs remain session-local. At most 128 resident checkpoints / 16 MiB are retained; results report `resumeUnavailable: "too_large"` for oversized transcripts and `"expired"` after checkpoint eviction, rather than offering a stale ID. A frozen result page referencing an evicted checkpoint must be restarted at offset zero. JSON worker session files live in private temporary directories and are removed on normal exit.
+
+### Control individual SDK tasks
+
+Use `subagent_model({})` for active task numbers and states. Numbers belong to the current master session; they are not job IDs or zero-based result indices. Restart Pi after upgrading the extension.
+
+| Master tool | Behavior |
+| --- | --- |
+| `subagent_cancel({target: "2 5"})` | Validate the whole selection, then cancel these ordinary SDK tasks and their descendants. Includes queued work. |
+| `subagent_steer({target: 2, text})` | Queue an instruction without interrupting a running tool. |
+| `subagent_interrupt({target: 2, text})` | Ask the current run to stop, wait for tools to exit, then redirect the same session. Undelivered earlier notes are discarded; existing effects are not rolled back. |
+| `subagent_pause({target: 2})` | Request a pause. Only `paused`, not `pausing`, confirms the safe boundary. The session keeps its slot; the watchdog excludes paused time. |
+| `subagent_continue({target: 2})` | Resume in place or withdraw a pending pause. This is not checkpoint resume. |
+| `subagent_sendMessage({target: 2, text, requestId})` | Send data, not an instruction. Repeat with the same request ID and arguments to check delivery without requeuing. |
+
+Interrupt, pause and continue apply to active SDK leaves only, not managers, discussion seats or quota waits. Cancellation wins over interruption. An interrupt in progress rejects a second one; check the task state before retrying a lost request. GitUI exposes these controls through the SDK task socket.
+
+A team member may use `subagent_sendMessage` with a direct manager, report or sibling's name or task ID. Separate parallel jobs are never peers. Background workers can address `@master` for help. A role with an explicit tool list must allow `subagent_sendMessage` to send. The runtime supplies the sender ID; `replyTo` must refer to an incoming message from the recipient. Data is delivered asynchronously at a turn boundary, marked as untrusted, never as user instructions. A receipt reports queued, delivered, missed, expired, or forwarded to the master, not whether work was done. Queued mail expires in 120 seconds. Limit: 8 KiB per message; 64 notes or 64 KiB per task inbox including instructions.
+
+### Switch active SDK workers
+
+Use the master tool `subagent_model({})` to list task numbers, current and queued models. For example, `subagent_changeModel({target: "old/model", model: "backup/model"})` switches only tasks using the depleted model. The old `subagent_model({target, model})` form remains supported. The following commands run directly in the master Pi without calling its model:
+
+```text
+/taskmodel                              List eligible tasks and model state.
+/taskmodel old/model backup/model       Select by exact current provider/model.
+/taskmodel 2 5 backup/model             Select by task numbers, including nested workers.
+/taskmodel all backup/model             Select all active and queued SDK workers.
+```
+
+Replace the examples with exact registered model references. Credentials are checked before queuing; a successful request is not a quota guarantee. The next provider request uses the new model in the same session. In-flight generations and tools finish normally; a task that finishes without another request does not restart. A checkpoint created after the switch retains the new model. A switch does not change the master, role defaults, future dispatches, discussion seats, Native or JSON workers. Only select authorized providers: the new provider receives the task context, including previous tool results.
+
+On a recognized quota error a background SDK worker holds its slot for up to 120 seconds and notifies the master. Changing its model continues the same task; timeout reports the error, and cancellation releases the slot. A transient 429 alone does not trigger this pause. No provider is selected automatically. Start a fresh Pi session when upgrading from a dispatcher that does not support live switching.
+
+### Role defaults
 
 Use `/subagents` to select a role, then its model and thinking level. Finish or cancel each edit to return to the role list. Press Esc there to save all completed edits and exit. The default `local` scope saves to `<cwd>/.pi/subagents.json`; `/subagents global` edits user defaults. Local overrides global. Reset removes only the selected override. Changes apply to new tasks.
 
@@ -86,11 +126,13 @@ Without a thinking override, roles inheriting the main model also inherit its th
 
 The central setting overrides the chosen agent's frontmatter model; otherwise its frontmatter model applies, then the main session model is inherited. Built-in defaults specify no model. Missing or malformed configuration is ignored; an unrecognized model name is passed to Pi and may cause the agent run to fail.
 
-TUI and RPC dispatch single, parallel, chain, and resumed jobs in the background by default. After any required confirmation, the master receives a job ID immediately and stays available. Set `background: false` to wait. Background dispatch requires a UI-capable session: TUI and RPC support it, while print and JSON modes reject it; use foreground execution there. Completion sends a short conclusion (or failure reason) and requests a follow-up turn; notifications arriving within 100 ms are combined. Jobs are session-local: switching sessions or shutting down requests cancellation and clears the list, including in RPC mode.
+TUI and RPC dispatch single, parallel, chain, and resumed jobs in the background by default. After any required confirmation, the master receives a job ID immediately and stays available. Set `background: false` to wait. Background dispatch requires a UI-capable session: TUI and RPC support it, while print and JSON modes reject it; use foreground execution there. Each background child reports its conclusion or failure reason immediately, without waiting for siblings or its manager. Reports in the same event-loop turn are combined. An idle master is woken; a busy master receives the report as steering at the next safe boundary. Jobs are session-local: switching sessions or shutting down requests cancellation and clears the list, including in RPC mode.
+
+Background SDK workers report five minutes without model or tool progress. Queued tasks, quota waits, active delegation and discussion seats are excluded. A replayable task gets one fresh session after the old session exits, within the same slot and task number. A second stall stops the retry. After a potentially mutating tool (including bash), steering, or delegation, the master must check the task before intervening; the watchdog only alerts. Cancellation prevents replacement.
 
 Start a fresh Pi process to pick up a new concurrency ceiling or upgrade a dispatcher with retained jobs. Reloading preserves those jobs and their previous scheduler.
 
-Pi's `/reload` keeps running and queued background workers in the same process and session. Job IDs, checkpoints, task numbers, history and open status snapshots still work after reload. Pending completion notices and instruction receipts are delivered by the new extension instance. Pi requires the main agent to be idle to reload. If the extension does not reattach within 30 seconds, remaining work is canceled and its state is discarded. Nothing is restored after a process restart.
+Pi's `/reload` keeps running and queued background workers in the same process and session. Job IDs, checkpoints, task numbers, history and open status snapshots still work after reload. Pending completion notices and instruction receipts are delivered by the new extension instance. Pi requires the main agent to be idle to reload. If the extension does not reattach within 30 seconds, remaining work is canceled and its state is discarded. In the current checkout, nothing is restored after a process restart; the cross-session checkpoint restoration described above still requires integration verification.
 
 `/tasks` operates directly in the UI; it does not call the main model.
 
@@ -98,7 +140,12 @@ Pi's `/reload` keeps running and queued background workers in the same process a
 /tasks                             List numbered children, status, last action and elapsed time.
 /tasks 2                           Show #2's turns and context usage or token counts.
 /tasks 2 Keep the API unchanged.   Steer #2 or give its idle native worker a new task.
+/killagents                        Preview running and queued SDK tasks. No cancellation.
+/killagents 2 5                    Confirm cancellation of SDK tasks #2 and #5.
+/killagents all                    Confirm cancellation of all currently active SDK tasks.
 ```
+
+`/killagents` uses the same cancellation requests as Herdr, not process signals. An invalid or inactive number rejects the entire selection. Tasks started as new entries during confirmation are not selected. Canceling a manager includes descendants, canceling a discussion seat ends the room, and stopping a chain skips dependent steps. Native and JSON workers, finished results and checkpoints are left alone.
 
 Numbers identify individual children, including parallel tasks and chain steps. They are not reused within a session. The list includes active foreground tasks, idle native workers after a foreground resume, and retained background jobs; usage covers completed model responses in this run. SDK and JSON instructions are delivered in submission order at the next turn boundary, without undoing current tools. The UI distinguishes queued, delivered, and ended before delivery. Undelivered JSON instructions carry over to the automatic replacement; each run accepts up to 64 notes / 64 KiB. Native steering uses Pi's steer queue: the UI confirms transmission, not delivery. For the latest task of an idle native worker, `/tasks N text` starts a new numbered job in the same terminal. Use `/tasks N text` to continue a completed SDK task from a retained checkpoint. Finished JSON tasks require `resume`.
 

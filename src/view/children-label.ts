@@ -14,6 +14,8 @@ export type ChildProgress = {
 	action: string;
 	turns: number;
 	elapsed: string;
+	lastActivity?: number;
+	protectedFromCleanup?: true;
 	terminal?: string;
 	contextPercent?: number;
 	room?: string;

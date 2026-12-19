@@ -13,6 +13,7 @@ type Child = {
 	messages?: readonly ResultMessage[];
 };
 type Reference = (jobId: string, taskIndex: number) => { n: number } | undefined;
+type NestedReference = (jobId: string, taskId: string) => { n: number } | undefined;
 
 function compact(text = "", limit = 240) {
 	const line = stripTerminalSequences(text).replace(/[\p{Cc}\p{Cf}\p{Cs}\s]+/gu, " ").trim();
@@ -36,22 +37,33 @@ function summarize(child: Child) {
 }
 
 /** Keep this observer with the session runtime across reloads; enqueue owns delivery. */
-export function createChildNotifications(enqueue: (text: string) => void, reference?: Reference) {
-	const announced = new Map<string, Set<number>>();
+export function createChildNotifications(
+	enqueue: (text: string) => void, reference?: Reference, nestedReference?: NestedReference,
+) {
+	const announced = new Map<string, Set<number | string>>();
+	const report = (jobId: string, key: number | string, label: string, subject: string, child: Readonly<Child>) => {
+		const { status } = child;
+		if (status !== "completed" && status !== "failed" && status !== "partial" && status !== "aborted") return false;
+		let children = announced.get(jobId);
+		if (children?.has(key)) return false;
+		if (!children) announced.set(jobId, children = new Set());
+		children.add(key);
+		const context = child.contextPercent === undefined ? "" : ` · context ${child.contextPercent}%`;
+		const resume = child.terminal && child.resumeId ? ` [resume: ${child.resumeId}${context}]` : "";
+		enqueue(`Subagent ${jobId} ${label} (${compact(subject, 40)}): ${status} — ${summarize(child)}${resume}`);
+		return true;
+	};
 	return {
 		observe(jobId: string, taskIndex: number, child: Readonly<Child>) {
-			const { status } = child;
-			if (status !== "completed" && status !== "failed" && status !== "partial" && status !== "aborted") return false;
-			let children = announced.get(jobId);
-			if (children?.has(taskIndex)) return false;
-			if (!children) announced.set(jobId, children = new Set());
-			children.add(taskIndex);
 			const n = reference?.(jobId, taskIndex)?.n;
 			const label = n === undefined ? `task ${taskIndex + 1}` : `#${n}`;
-			const context = child.contextPercent === undefined ? "" : ` · context ${child.contextPercent}%`;
-			const resume = child.terminal && child.resumeId ? ` [resume: ${child.resumeId}${context}]` : "";
-			enqueue(`Subagent ${jobId} ${label} (${compact(child.agent, 40)}): ${status} — ${summarize(child)}${resume}`);
-			return true;
+			return report(jobId, taskIndex, label, child.agent, child);
+		},
+		// Team delegations live outside the job's top-level results; identify them by task ID.
+		observeNested(jobId: string, taskId: string, name: string, agent: string, child: Readonly<Child>) {
+			const n = nestedReference?.(jobId, taskId)?.n;
+			const subject = name === agent ? name : `${name}/${agent}`;
+			return report(jobId, `nested:${taskId}`, n === undefined ? "task" : `#${n}`, subject, child);
 		},
 		clearJob(jobId: string) { announced.delete(jobId); },
 		clear() { announced.clear(); },
