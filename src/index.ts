@@ -652,7 +652,7 @@ const SubagentParams = Type.Object({
 	tasks: Type.Optional(Type.Array(TaskItem, { description: "Array of {agent, task} for parallel execution" })),
 	concurrency: Type.Optional(Type.Integer({
 		minimum: 1, maximum: SDK_BATCH_LIMIT,
-		description: "SDK tasks only. Choose a lower parallelism for this batch if necessary. Omit to run all independent tasks within the shared limit.",
+		description: "SDK tasks only. Choose a lower parallelism for this batch's top-level tasks if necessary. Omit to run all independent tasks within the shared limit.",
 	})),
 	chain: Type.Optional(Type.Array(ChainItem, { description: "Array of {agent, task} for sequential execution" })),
 	agentScope: Type.Optional(AgentScopeSchema),
