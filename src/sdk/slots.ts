@@ -6,22 +6,26 @@ export function createSlotPool(limit: number) {
 	const queue: Array<{ batch: Slots; ready: () => void }> = [];
 	const available = (batch: Slots) => active < limit && batch.active < batch.limit;
 
-	function acquire(batch: Slots) {
+	function acquire(batch: Slots, nested: boolean) {
 		active++;
-		batch.active++;
+		if (!nested) batch.active++;
 		return true;
 	}
 
 	function reserve(batch: Slots, signal?: AbortSignal, nested = false) {
 		if (signal?.aborted) return false;
-		if (available(batch)) return acquire(batch);
-		// A manager holds a slot while waiting for its reports. Never queue behind it.
-		if (nested) return false;
+		if (nested) {
+			// A batch limit covers its top-level tasks only; delegated members use spare session slots.
+			// A manager holds a slot while waiting for its reports. Never queue behind it.
+			if (active >= limit) return false;
+			return acquire(batch, true);
+		}
+		if (available(batch)) return acquire(batch, false);
 
 		return new Promise<boolean>(resolve => {
 			const ready = () => {
 				signal?.removeEventListener("abort", cancel);
-				resolve(acquire(batch));
+				resolve(acquire(batch, false));
 			};
 			const waiter = { batch, ready };
 			const cancel = () => {
@@ -34,9 +38,9 @@ export function createSlotPool(limit: number) {
 		});
 	}
 
-	function release(batch: Slots) {
+	function release(batch: Slots, nested = false) {
 		active--;
-		batch.active--;
+		if (!nested) batch.active--;
 		// A full batch must not block other batches with spare capacity.
 		const index = queue.findIndex(waiter => available(waiter.batch));
 		if (index !== -1) queue.splice(index, 1)[0].ready();

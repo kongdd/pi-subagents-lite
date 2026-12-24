@@ -318,21 +318,53 @@ test("Swarm: four hydrologists each delegate to four doctoral students in their 
 	} finally { await f.close(); }
 });
 
-test("a waiting manager cannot deadlock the global or batch limit", async () => {
-	for (const cap of [1, 2]) {
-		const f = await fixture(cap);
-		try {
-			let error = "";
-			f.fake.setResponses([ask("analysis", "analyse"), ctx => {
-				error = JSON.stringify(ctx.messages.at(-1));
-				return fauxAssistantMessage("no capacity");
-			}]);
-			const args = cap === 1 ? lead : { tasks: [lead], concurrency: 1 };
-			const result = await f.run({ ...args, background: false });
-			expect(error).toContain("No free SDK slot");
-			expect(result.details.results[0].delegations[0].status).toBe("failed");
-		} finally { await f.close(); }
-	}
+test("a waiting manager fails immediately at the global limit without queuing behind itself", async () => {
+	const f = await fixture(1);
+	try {
+		let error = "";
+		f.fake.setResponses([ask("analysis", "analyse"), ctx => {
+			error = JSON.stringify(ctx.messages.at(-1));
+			return fauxAssistantMessage("no capacity");
+		}]);
+		const result = await f.run({ ...lead, background: false });
+		expect(error).toContain("No free SDK slot");
+		expect(result.details.results[0].delegations[0].status).toBe("failed");
+	} finally { await f.close(); }
+});
+
+test("a full batch concurrency still delegates explicit team members within the shared limit", async () => {
+	const f = await fixture(5);
+	const gate = Promise.withResolvers<void>();
+	try {
+		f.fake.setResponses(Array.from({ length: 24 }, () => async ctx => {
+			const history = JSON.stringify(ctx.messages);
+			if (ctx.messages.at(-1)?.role === "toolResult") {
+				if (history.includes("member b")) return fauxAssistantMessage("lead complete");
+				return fauxAssistantMessage(fauxToolCall("subagent", { agent: "b", task: "member b" }), { stopReason: "toolUse" });
+			}
+			if (history.includes("plain left")) { await gate.promise; return fauxAssistantMessage("left complete"); }
+			if (history.includes("plain right")) { await gate.promise; return fauxAssistantMessage("right complete"); }
+			if (history.includes("member a")) return fauxAssistantMessage("a complete");
+			if (history.includes("member b")) return fauxAssistantMessage("b complete");
+			return fauxAssistantMessage(fauxToolCall("subagent", { agent: "a", task: "member a" }), { stopReason: "toolUse" });
+		}));
+		const job = await f.run({
+			tasks: [
+				{ agent: "worker", name: "left", task: "plain left" },
+				{ agent: "worker", name: "right", task: "plain right" },
+				{ agent: "leader", name: "coordinator", task: "coordinate", team: [{ agent: "worker", name: "a" }, { agent: "worker", name: "b" }] },
+			],
+			concurrency: 3,
+		});
+		const id = job.content[0].text.split(": ")[1];
+		const leader = await until(async () => {
+			const result = await f.status(id, 2);
+			return result?.status === "completed" && result;
+		});
+		gate.resolve();
+		expect(leader.delegations.map((delegation: any) => delegation.status)).toEqual(["completed", "completed"]);
+		await until(async () => (await f.status(id)).status === "completed");
+	} finally { gate.resolve(); await f.close(); }
 });
 
 test("Herdr cancellation follows the selected manager's descendants, not its parent", async () => {

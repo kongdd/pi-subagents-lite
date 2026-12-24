@@ -893,8 +893,9 @@ function createRuntime(native: NativeDispatch) {
 	const runReserved = async (parent: string | undefined, ...args: Parameters<typeof runSingleAgentUnrestricted>): Promise<SingleResult> => {
 		const [defaults, { agent }, name, task, step, signal] = args;
 		const slots = defaults.batch ?? processes;
-		if (!await pool.reserve(slots, signal, !!defaults.team?.parentId)) {
-			if (!defaults.team?.parentId) defaults.team?.close?.();
+		const nested = !!defaults.team?.parentId;
+		if (!await pool.reserve(slots, signal, nested)) {
+			if (!nested) defaults.team?.close?.();
 			return signal?.aborted
 				? createUnstartedResult(name, task, step, "skipped", "Canceled before starting")
 				: createUnstartedResult(name, task, step, "failed", "No free SDK slot for delegation.");
@@ -993,12 +994,12 @@ function createRuntime(native: NativeDispatch) {
 				}
 			}
 			if (claimedId) takenResumes.delete(claimedId);
-			if (!defaults.team?.parentId) defaults.team?.close?.();
+			if (!nested) defaults.team?.close?.();
 			try { if (claim) members?.release(claim.id, claim.token); }
 			finally {
 				finishClaim?.();
 				if (defaults.team) activeSeats.delete(defaults.team.taskId);
-				pool.release(slots);
+				pool.release(slots, nested);
 			}
 		}
 	};
