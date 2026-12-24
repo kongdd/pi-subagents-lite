@@ -339,13 +339,13 @@ test("a full batch concurrency still delegates explicit team members within the 
 		f.fake.setResponses(Array.from({ length: 24 }, () => async ctx => {
 			const history = JSON.stringify(ctx.messages);
 			if (ctx.messages.at(-1)?.role === "toolResult") {
-				if (history.includes("member b")) return fauxAssistantMessage("lead complete");
-				return fauxAssistantMessage(fauxToolCall("subagent", { agent: "b", task: "member b" }), { stopReason: "toolUse" });
+				if (history.includes("member-beta")) return fauxAssistantMessage("lead complete");
+				return fauxAssistantMessage(fauxToolCall("subagent", { agent: "b", task: "member-beta" }), { stopReason: "toolUse" });
 			}
 			if (history.includes("plain left")) { await gate.promise; return fauxAssistantMessage("left complete"); }
 			if (history.includes("plain right")) { await gate.promise; return fauxAssistantMessage("right complete"); }
-			if (history.includes("member a")) return fauxAssistantMessage("a complete");
-			if (history.includes("member b")) return fauxAssistantMessage("b complete");
+			if (history.includes("member-alpha")) return fauxAssistantMessage("a complete");
+			if (history.includes("member-beta")) return fauxAssistantMessage("b complete");
 			return fauxAssistantMessage(fauxToolCall("subagent", { agent: "a", task: "member a" }), { stopReason: "toolUse" });
 		}));
 		const job = await f.run({

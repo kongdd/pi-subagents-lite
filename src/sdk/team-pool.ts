@@ -55,22 +55,42 @@ export function createTeamPool(changed: () => void = () => {}) {
 		p.member.name = name;
 		m.names.set(name, p.id);
 	}
-	function move(p: Person, target: Manager | undefined, reason: Person["reason"]) {
+	function place(p: Person, target: Manager | undefined, reason: Person["reason"], member: Member, dynamic: boolean, name?: string) {
 		touch(p.managerId); touch(target?.key); touch(p.id);
 		unbind(p);
 		p.managerId = target?.key ?? null;
 		p.reason = reason;
-		p.member.reports = [];
-		p.dynamic = true;
-		if (target) alias(target, p);
+		p.member = member;
+		p.dynamic = dynamic;
+		if (target) {
+			if (name) target.names.set(name, p.id);
+			else alias(target, p);
+		}
 		// A change in authority invalidates private history even if the old owner later returns.
 		p.latest = undefined;
 		checkpoints.delete(p.id);
+	}
+	function move(p: Person, target: Manager | undefined, reason: Person["reason"]) {
+		place(p, target, reason, { ...structuredClone(p.member), reports: [] }, true);
 	}
 	function direct(m: Manager, id: string) {
 		const p = people.get(id);
 		if (!p || p.managerId !== m.key) throw new Error("Not a direct member of this manager.");
 		return p;
+	}
+	function pickIdle(m: Manager, template: Member, task?: string) {
+		const refs = task ? taskReferences(task) : new Set<string>();
+		const score = (p: Person) => [
+			p.modules.filter(ref => refs.has(ref)).length,
+			Number(p.member.name === template.name),
+			Number(!!p.verified),
+		];
+		return [...people.values()].filter(p => p.managerId === null && !p.archived && free(p) &&
+			sameMemberConfig({ cwd: m.cwd, agent: template.agent }, { cwd: p.cwd, agent: p.member.agent }))
+			.sort((a, b) => {
+				const x = score(b), y = score(a);
+				return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+			})[0];
 	}
 	function create(m: Manager, template: Member, dynamic: boolean) {
 		const member = structuredClone(template);
@@ -141,7 +161,13 @@ export function createTeamPool(changed: () => void = () => {}) {
 			} else {
 				const template = m.templates.find(t => t.agent.name === options.role);
 				if (!template) throw new Error("Role is not authorized.");
-				p = create(m, template, true);
+				const candidate = pickIdle(m, template);
+				if (candidate) {
+					const member = structuredClone(template);
+					member.reports = [];
+					place(candidate, m, "assigned", member, true);
+					p = candidate;
+				} else p = create(m, template, true);
 			}
 			notify(p.id); return describe(p);
 		},
@@ -210,7 +236,11 @@ export function createTeamPool(changed: () => void = () => {}) {
 				if (bound) p = direct(m, bound);
 				else {
 					if (!isIndependentTask(args.task) && !isIndependentTask(template.agent.name) && (args.context === "resume" || args.context === "summary")) throw new Error(args.context === "resume" ? "Resume requires related work by the same manager." : "No verified summary available.");
-					p = create(m, template, false); m.names.set(template.name, p.id);
+					const candidate = pickIdle(m, template, args.task);
+					if (candidate) {
+						place(candidate, m, "assigned", structuredClone(template), false, template.name);
+						p = candidate;
+					} else { p = create(m, template, false); m.names.set(template.name, p.id); }
 				}
 			}
 			if (p.archived || p.busy) throw new Error("Member is archived or busy.");

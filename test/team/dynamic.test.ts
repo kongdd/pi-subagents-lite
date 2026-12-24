@@ -25,6 +25,25 @@ test("independent SDK review ignores explicit reuse and rejects resume", async (
 	} finally { await f.close(); }
 });
 
+test("a new team reuses the shared idle member instead of creating another", async () => {
+	const f = await fixture(2);
+	try {
+		f.fake.setResponses([
+			fauxAssistantMessage(fauxToolCall("subagent", { agent: "w", task: "work one" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("one"), fauxAssistantMessage("done one"),
+			fauxAssistantMessage(fauxToolCall("subagent", { agent: "w", task: "work two" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("two"), fauxAssistantMessage("done two"),
+		]);
+		const args = { agent: "leader", task: "coordinate", team: [{ agent: "worker", name: "w" }], background: false };
+		const first = await f.run({ ...args, task: "first" });
+		const memberId = first.details.results[0].delegations[0].memberId;
+		await until(async () => (await f.control("members", {})).details.find((m: any) => m.memberId === memberId)?.memberState === "available");
+		const second = await f.run({ ...args, task: "second" });
+		expect(second.details.results[0].delegations[0].memberId).toBe(memberId);
+		expect((await f.control("members", {})).details.filter((m: any) => m.role === "worker")).toHaveLength(1);
+	} finally { await f.close(); }
+});
+
 test("master lists and atomically releases an active team's idle member", async () => {
 	const f = await fixture(2);
 	const gate = Promise.withResolvers<void>();

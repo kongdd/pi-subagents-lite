@@ -84,7 +84,7 @@ function teamTool(manager: Member, parentId: string, pool: Pool, ensure: () => v
 	return defineTool<typeof parameters, Delegation | { taskId: string }>({
 		name: "subagent",
 		label: "Delegate to a team member",
-		description: "Use action list (optional role/task), request (role or memberId), release (memberId), or verify (memberId, taskId, summary). Delegate with memberId or agent and task, optionally context resume/summary/fresh. background: true returns {taskId}; wait with {wait: taskId} before finishing. " +
+		description: "Use action list (optional role/task), request (role or memberId), release (memberId), or verify (memberId, taskId, summary). Delegate with memberId or agent and task, optionally context resume/summary/fresh; template delegation and request(role) reuse a compatible idle shared member before creating another. background: true returns {taskId}; wait with {wait: taskId} before finishing. " +
 			manager.reports.map(r => `${r.name} (${r.agent.name}): ${r.agent.description}`).join("; "),
 		parameters,
 		async execute(_id, args, callSignal) {

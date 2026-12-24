@@ -94,6 +94,41 @@ test("nested manager rework keeps its reports until root team ends", () => {
 });
 
 
+test("template delegation reuses compatible released members instead of growing the pool", () => {
+	const pool = createTeamPool(); register(pool, "a");
+	const first = pool.begin("a", { agent: "alice", task: "edit src/a.ts" }, "t1");
+	pool.finish("t1", { status: "completed", output: "done", delivered: true });
+	pool.end("a");
+	expect(pool.state(first.memberId)).toMatchObject({ memberState: "available", standbyReason: "team-ended" });
+	register(pool, "b", [{ ...member, name: "bob" }]);
+	const second = pool.begin("b", { agent: "bob", task: "edit src/b.ts" }, "t2");
+	expect(second.memberId).toBe(first.memberId);
+	expect(second.member.name).toBe("bob");
+	expect(pool.masterList()).toHaveLength(1);
+	pool.finish("t2", { status: "completed" }); pool.end("b");
+	register(pool, "different", [{ ...member, agent: { ...agent, tools: ["bash"] } }]);
+	const incompatible = pool.begin("different", { agent: "alice", task: "work" }, "t3");
+	expect(incompatible.memberId).not.toBe(first.memberId);
+	pool.finish("t3", { status: "completed" }); pool.end("different");
+	pool.close();
+});
+
+test("role requests reuse idle shared members before creating another", () => {
+	const pool = createTeamPool(); register(pool, "a");
+	const first = pool.request("a", { role: "worker" });
+	const extra = pool.request("a", { role: "worker" });
+	expect(extra.memberId).not.toBe(first.memberId);
+	expect(pool.masterList()).toHaveLength(2);
+	pool.begin("a", { memberId: first.memberId, task: "work" }, "t1");
+	pool.finish("t1", { status: "completed" }); pool.release("a", first.memberId); pool.end("a");
+	register(pool, "b");
+	const reused = pool.request("b", { role: "worker" });
+	expect([first.memberId, extra.memberId]).toContain(reused.memberId);
+	expect(pool.masterList()).toHaveLength(2);
+	expect(pool.request("b", { role: "worker" }).memberId).not.toBe(reused.memberId);
+	pool.close();
+});
+
 test("lazy roster, transfer names and related-work isolation", () => {
 	const pool = createTeamPool(); register(pool, "a"); register(pool, "b");
 	expect(pool.masterList()).toEqual([]);
