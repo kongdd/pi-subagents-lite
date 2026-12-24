@@ -1,0 +1,8 @@
+diff --git a/build/esm/src/gaxios.d.ts b/build/esm/src/gaxios.d.ts
+--- a/build/esm/src/gaxios.d.ts
++++ b/build/esm/src/gaxios.d.ts
+@@ -12,3 +12,3 @@
+ interface FetchCompliance {
+-    fetch: typeof fetch;
++    fetch: WindowOrWorkerGlobalScope["fetch"];
+ }

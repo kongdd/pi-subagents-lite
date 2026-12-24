@@ -4,7 +4,7 @@ import { deserialize, serialize } from "node:v8";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AgentConfig } from "../agents/agents.ts";
 import type { ResolvedAgent } from "../dispatch-plan.ts";
-import { openMemberStore, type MemberScope } from "./member-store.ts";
+import { openMemberStore, type LifecycleRecord, type MemberMove, type MemberScope } from "./member-store.ts";
 import { checkpointMessages, type MemberHistory } from "./member-history.ts";
 
 export type Checkpoint = {
@@ -15,11 +15,18 @@ export type Checkpoint = {
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
 	references?: Set<string>;
+	completedAt?: number;
 };
 export type ReusePolicy = "auto" | string[];
 
+// A request for an independent assessment takes precedence over matching references.
+export const isIndependentTask = (task: string) =>
+	/\b(?:independent(?:ly)?|review(?:er)?|audit|fresh)\b|独立|复核|审查|审核|评审|不带上次结论|从头|无关/i.test(task);
+
 type SessionMember = { id: string; checkpoint: Checkpoint; metadata: Buffer };
+export type PendingMove = SessionMember & { source?: MemberMove["source"]; forget(): void };
 type ClaimedSessionMember = SessionMember & { token: string };
+type ReusedMember = { previous: Checkpoint; reusedFrom: string; claim?: ClaimedSessionMember; taken?: Checkpoint };
 
 /** Session-owned completed SDK members. Metadata is opaque and must be validated by its consumer. */
 export function createSessionMemberArchive(path: string, scope: MemberScope) {
@@ -42,7 +49,18 @@ export function createSessionMemberArchive(path: string, scope: MemberScope) {
 		} catch { return undefined; }
 	}
 	return {
+		acquireWriter() { store.acquireWriter(scope); },
+		lifecycle() { return store.lifecycle(scope); },
+		revision(ids: string[]) { return JSON.stringify(store.revision(scope, ids)); },
+		commitLifecycle(record: LifecycleRecord, expectedVersion: string | null, expectedRevision?: string, pending: PendingMove[] = []) {
+			const moves = pending.map(member => ({ ...encode(member), source: member.source }));
+			if (!store.commitLifecycle(scope, record, expectedVersion, expectedRevision, moves)) return false;
+			for (const member of pending) member.forget();
+			return true;
+		},
 		list() { return store.listMembers(scope); },
+		rememberTask(id: string, metadata: Buffer) { return store.rememberTask(scope, id, metadata); },
+		listTasks() { return store.listTasks(scope); },
 		readHistory(id: string, metadata: Buffer): MemberHistory {
 			if (closed) return { unavailable: "Archived conversation is unavailable: session closed." };
 			try {
@@ -68,13 +86,15 @@ export function createSessionMemberArchive(path: string, scope: MemberScope) {
 		},
 		save(member: SessionMember) { return store.saveMember(scope, encode(member)); },
 		release(id: string, token: string) { return store.releaseMember(scope, id, token); },
+		consume(id: string, token: string) { return store.consumeMember(scope, id, token); },
 		replace(id: string, token: string, member: SessionMember) { return store.replaceMember(scope, id, token, encode(member)); },
 		close() { if (!closed) { closed = true; store.close(); } },
 	};
 }
 
 export function taskReferences(task: string) {
-	return new Set(task.match(/(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)+|[a-z]+[A-Z]\w*|[a-zA-Z]+_\w+/g) ?? []);
+	return new Set((task.match(/(?:[\p{L}\p{N}_-]+\/)*[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)+|[a-z]+[A-Z]\w*|[a-zA-Z]+_\w+/gu) ?? [])
+		.filter(ref => !/^v?\d+(?:\.\d+)+(?:[-+][\w.-]+)?$/i.test(ref)));
 }
 
 const IDLE_MS = 15 * 60_000;
@@ -93,9 +113,18 @@ function configHash(agent: AgentConfig) {
 	return hash(JSON.stringify(canonical(agent)));
 }
 
-type Index = { version: number; scope: string; id: string; cwd: string; agent: string; refs: string[]; time: number };
+export function sameMemberConfig(a: { cwd: string; agent: AgentConfig }, b: { cwd: string; agent: AgentConfig }) {
+	return a.cwd === b.cwd && isDeepStrictEqual(a.agent, b.agent);
+}
 
-export function createMemberPool({ path, scope }: { path?: string; scope?: string }) {
+export type MemberMatch = { cwd: string; agent: string; refs: string[] };
+export function memberMatch(checkpoint: Checkpoint): MemberMatch {
+	return { cwd: hash(checkpoint.cwd), agent: configHash(checkpoint.agent), refs: [...checkpoint.references!] };
+}
+
+type Index = MemberMatch & { version: number; scope: string; id: string; time: number };
+
+export function createMemberPool({ path, scope, blocked }: { path?: string; scope?: string; blocked?: (id: string) => boolean }) {
 	const store = path && scope ? openMemberStore(path) : undefined;
 	const namespace = hash(scope ?? "").slice(0, 24);
 	const prefix = `mp1-${namespace}-`;
@@ -111,7 +140,7 @@ export function createMemberPool({ path, scope }: { path?: string; scope?: strin
 	}
 	function indexFor(id: string, checkpoint: Checkpoint): Index {
 		return { version: VERSION, scope: namespace, id, cwd: hash(checkpoint.cwd), agent: configHash(checkpoint.agent),
-			refs: [...checkpoint.references!].map(hash), time: Date.now() };
+			refs: [...checkpoint.references!].map(hash), time: checkpoint.completedAt ?? Date.now() };
 	}
 	function schedule(id: string, checkpoint: Checkpoint) {
 		cancel(id);
@@ -165,6 +194,7 @@ export function createMemberPool({ path, scope }: { path?: string; scope?: strin
 		return bytes ? decode(bytes) : undefined;
 	}
 	function get(id: string): Checkpoint | undefined {
+		if (isBlocked(id)) return undefined;
 		const existing = memory.get(id);
 		if (existing) { schedule(id, existing); return existing; }
 		if (!store || closed || !store.peek(key(id, "i"))) return undefined;
@@ -180,15 +210,27 @@ export function createMemberPool({ path, scope }: { path?: string; scope?: strin
 		for (const id of memory.keys()) ids.add(id);
 		return ids.values();
 	}
+	const isBlocked = (id: string) => !!blocked?.(id) || !!(!closed && store?.isBlocked(id));
 	const pool = {
 		resident: memory as ReadonlyMap<string, Checkpoint>,
 		get, peek,
+		stage(member: SessionMember): PendingMove {
+			const { id } = member;
+			const source = memory.has(id) ? undefined : { index: key(id, "i"), data: key(id, "d") };
+			return { ...member, source, forget() { cancel(id); memory.delete(id); } };
+		},
+		take(id: string) {
+			const checkpoint = get(id);
+			if (checkpoint) pool.delete(id);
+			return checkpoint;
+		},
 		has(id: string) { return memory.has(id) || indexes().some(entry => entry.id === id); },
 		keys,
 		get size() { return [...keys()].length; },
 		set(id: string, checkpoint: Checkpoint) {
 			cancel(id);
 			if (store && !closed) { store.remove(key(id, "i")); store.remove(key(id, "d")); }
+			checkpoint.completedAt ??= Date.now();
 			memory.set(id, checkpoint);
 			schedule(id, checkpoint);
 			return pool;
@@ -202,33 +244,66 @@ export function createMemberPool({ path, scope }: { path?: string; scope?: strin
 		},
 		clear() { for (const id of timers.keys()) cancel(id); memory.clear(); },
 		close() { if (closed) return; pool.clear(); closed = true; store?.close(); },
-		selectMember(reuse: ReusePolicy, { agent, cwd }: ResolvedAgent, task: string) {
+		selectMember(reuse: ReusePolicy, { agent, cwd }: ResolvedAgent, task: string, session?: {
+			archive: ReturnType<typeof createSessionMemberArchive>;
+			describe: (metadata: Buffer) => { task: string; agent: string; ended?: number; match?: MemberMatch } | undefined;
+		}): ReusedMember | undefined {
 			if (!agent) return undefined;
+			const auto = reuse === "auto";
 			const refs = taskReferences(task);
+			if (auto && !refs.size) return undefined;
 			const hashedRefs = new Set([...refs].map(hash));
 			const disk = new Map(indexes().map(entry => [entry.id, entry]));
-			const ids = reuse === "auto" ? [...keys()].reverse() : reuse;
-			const candidates: { id: string; score: number }[] = [];
+			const archive = session?.archive;
+			const stored = new Map(auto ? archive?.list().map(({ id, metadata }) => [id, metadata] as const) : undefined);
+			const ids = auto ? new Set([...memory.keys()].reverse().concat([...disk.keys()], [...stored.keys()])) : reuse;
+			const candidates: { id: string; score: number; time: number; metadata?: Buffer }[] = [];
+			const cwdKey = hash(cwd), roleKey = configHash(agent);
+			const matches = (saved: Checkpoint) => sameMemberConfig(saved, { cwd, agent });
+			const overlap = (saved: Iterable<string>) => [...saved].filter(ref => refs.has(ref)).length;
 			for (const id of ids) {
-				const saved = memory.get(id);
+				if (blocked?.(id)) continue;
+				const resident = memory.get(id);
 				const entry = disk.get(id);
-				let score = 0;
-				if (saved) {
-					if (!saved.references || saved.cwd !== cwd || !isDeepStrictEqual(saved.agent, agent)) continue;
-					for (const ref of refs) if (saved.references.has(ref)) score++;
+				if (resident?.references && matches(resident)) {
+					candidates.push({ id, score: overlap(resident.references), time: resident.completedAt ?? 0 });
+				} else if (entry?.cwd === cwdKey && entry.agent === roleKey) {
+					candidates.push({ id, score: entry.refs.filter(ref => hashedRefs.has(ref)).length, time: entry.time });
+				} else if (auto) {
+					const metadata = stored.get(id);
+					const saved = metadata && session?.describe(metadata);
+					if (!saved || saved.agent !== agent.name) continue;
+					const match = saved.match;
+					if (match && (match.cwd !== cwdKey || match.agent !== roleKey)) continue;
+					// shortcut: old rows only index the displayed task; use an explicit ID after steering changed it.
+					const score = overlap(match?.refs ?? taskReferences(saved.task));
+					if (score) candidates.push({ id, score, time: saved.ended ?? 0, metadata });
 				} else {
-					if (!entry || entry.cwd !== hash(cwd) || entry.agent !== configHash(agent)) continue;
-					for (const ref of entry.refs) if (hashedRefs.has(ref)) score++;
+					const member = archive?.peek(id);
+					if (member?.checkpoint.references && matches(member.checkpoint)) {
+						candidates.push({ id, score: overlap(member.checkpoint.references), time: 0, metadata: member.metadata });
+					}
 				}
-				if (reuse !== "auto" || score > 0) candidates.push({ id, score });
 			}
-			candidates.sort((a, b) => b.score - a.score);
-			for (const { id } of candidates) {
-				const previous = get(id);
-				if (!previous?.references || previous.cwd !== cwd || !isDeepStrictEqual(previous.agent, agent)) continue;
-				delete previous.references;
-				cancel(id);
-				return { previous, reusedFrom: id };
+			candidates.sort((a, b) => b.score - a.score || (auto ? b.time - a.time : 0));
+			for (const { id, score, metadata } of candidates) {
+				if (auto && !score) break;
+				if (blocked?.(id) || (!metadata && isBlocked(id))) continue;
+				if (archive && metadata) {
+					const claim = archive.claim(id);
+					if (!claim) continue;
+					const { checkpoint } = claim;
+					if (claim.metadata.equals(metadata) && checkpoint.references && matches(checkpoint) && overlap(checkpoint.references) === score) {
+						return { previous: { ...checkpoint, references: undefined }, reusedFrom: id, claim };
+					}
+					archive.release(id, claim.token);
+					continue;
+				}
+				const candidate = get(id);
+				if (!candidate?.references || !matches(candidate)) continue;
+				const taken = pool.take(id);
+				if (!taken) continue;
+				return { previous: { ...taken, references: undefined }, reusedFrom: id, taken };
 			}
 			return undefined;
 		},

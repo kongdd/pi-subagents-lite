@@ -6,13 +6,63 @@ import { createConnection, createServer } from "node:net";
 import { stripVTControlCharacters } from "node:util";
 
 const validId = value => typeof value === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(value);
-const payloadActions = new Set(["draft", "steer", "interrupt", "room", "role", "say", "moderate", "cancel-snapshot", "transfer"]);
+const payloadActions = new Set(["draft", "steer", "interrupt", "room", "role", "say", "moderate", "cancel-snapshot", "transfer", "members"]);
 const validAction = value => value === "status" || value === "cancel" || value === "cancel-dead" || value === "pause" || value === "continue" || payloadActions.has(value);
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+// Membership is current presentation state, never task authority or historical lineage.
+export function publicMemberState(memberId, state) {
+	if (!validId(memberId) || !isObject(state) ||
+		!(state.managerId === null || validId(state.managerId)) || typeof state.assignable !== "boolean") return;
+	const { managerId, memberState, standbyReason, assignable } = state;
+	if (memberState === "busy") {
+		if (assignable || standbyReason !== undefined) return;
+	} else if (memberState === "standby") {
+		if (managerId === null || (standbyReason !== undefined && standbyReason !== "assigned")) return;
+	} else if (memberState === "available") {
+		if (managerId !== null || !assignable || (standbyReason !== undefined && standbyReason !== "released" && standbyReason !== "team-ended")) return;
+	} else if (memberState === "archived") {
+		if (managerId !== null || assignable || standbyReason !== undefined) return;
+	} else return;
+	return { managerId, memberState, assignable, ...(standbyReason !== undefined && { standbyReason }) };
+}
 const maxRequest = 64 * 1024;
 const maxReply = 512 * 1024;
 
+export function validMembersPayload(payload) {
+	if (!isObject(payload)) return false;
+	const keys = Object.keys(payload);
+	if (payload.action === "preview") return keys.length === 1;
+	return (payload.action === "archive" || payload.action === "recall") && keys.length === 3 &&
+		validId(payload.previewId) && Array.isArray(payload.memberIds) &&
+		payload.memberIds.every(validId) && new Set(payload.memberIds).size === payload.memberIds.length;
+}
+
+export function publicMembersResult(action, result) {
+	if (!isObject(result)) return;
+	if (action === "preview") {
+		if (!validId(result.previewId) || typeof result.complete !== "boolean" || !Array.isArray(result.members)) return;
+		const members = result.members.map(member => {
+			if (!isObject(member) || !validId(member.memberId) ||
+				![member.name, member.role, member.version].every(value => typeof value === "string") ||
+				(member.latestTaskId !== undefined && !validId(member.latestTaskId)) ||
+				typeof member.archived !== "boolean" || typeof member.eligible !== "boolean" ||
+				(member.archived && member.eligible) ||
+				(member.reason !== undefined && typeof member.reason !== "string")) return;
+			const { memberId, name, role, version, latestTaskId, archived, eligible, reason } = member;
+			return { memberId, name, role, version, ...(latestTaskId !== undefined && { latestTaskId }), archived, eligible, ...(reason !== undefined && { reason }) };
+		});
+		if (members.includes(undefined) || new Set(members.map(member => member.memberId)).size !== members.length) return;
+		return { previewId: result.previewId, complete: result.complete, members };
+	}
+	if (action !== "archive" && action !== "recall") return;
+	const { kept, archived, skipped, recalled } = result;
+	if (![kept, archived, skipped, recalled].every(value => Number.isSafeInteger(value) && value >= 0)) return;
+	return { kept, archived, skipped, recalled };
+}
+
 function validPayload(action, payload) {
+	if (action === "members") return validMembersPayload(payload);
 	return isObject(payload) && (action !== "transfer" || (
 		Object.keys(payload).length === 2 &&
 		Object.hasOwn(payload, "leaderId") && Object.hasOwn(payload, "expectedParentId") &&
@@ -132,7 +182,16 @@ function publicMessage(message) {
 	return { id, round, from, kind, text, ...(to !== undefined && { to }), ...(replyTo !== undefined && { replyTo }) };
 }
 
-function publicCommand(action, id, data) {
+function publicCommand(action, id, data, payload) {
+	if (action === "members") {
+		if (data?.status !== "idle") return { id, status: "idle", error: "Invalid members reply" };
+		if (typeof data.error === "string" && data.error.trim() && data.ok === undefined) return { id, status: "idle", error: preview(data.error, 512) };
+		let result = data.ok === true && data.error === undefined && publicMembersResult(payload.action, data.result);
+		if (result && payload.action !== "preview" && (payload.action === "archive"
+			? result.recalled !== 0 || result.archived + result.skipped !== payload.memberIds.length
+			: result.archived !== 0 || result.recalled + result.skipped !== payload.memberIds.length)) result = undefined;
+		return result ? { id, status: "idle", ok: true, result } : { id, status: "idle", error: "Invalid members reply" };
+	}
 	if (!validId(data?.status)) return null;
 	const head = { id, status: data.status };
 	if (typeof data.error === "string") return { ...head, error: preview(data.error, 512) };
@@ -202,14 +261,16 @@ function activity(data) {
 }
 
 // Only expose bounded tool previews, never raw argument objects, results or error stacks.
-function publicResult(action, id, data) {
-	if (action !== "status" && action !== "cancel" && action !== "cancel-dead") return publicCommand(action, id, data);
+function publicResult(action, id, data, payload) {
+	if (action !== "status" && action !== "cancel" && action !== "cancel-dead") return publicCommand(action, id, data, payload);
 	if (!validId(data?.status)) return null;
 	if (action === "cancel-dead" && typeof data.error === "string") return { id, status: data.status, error: preview(data.error, 512) };
 	if (action === "cancel" || action === "cancel-dead") return { id, status: data.status };
 	return {
 		id, status: data.status,
 		parentId: validId(data.parentId) ? data.parentId : undefined,
+		memberId: validId(data.memberId) ? data.memberId : undefined,
+		...publicMemberState(data.memberId, data),
 		n: Number.isSafeInteger(data.n) ? data.n : undefined,
 		agent: preview(data.agent, 160), task: preview(data.task, 1024),
 		action: preview(data.action, 512), elapsed: preview(data.elapsed, 32),
@@ -222,8 +283,8 @@ function publicResult(action, id, data) {
 	};
 }
 
-function reply(action, id, data) {
-	const result = publicResult(action, id, data);
+function reply(action, id, data, payload) {
+	const result = publicResult(action, id, data, payload);
 	const line = JSON.stringify(result) + "\n";
 	if (Buffer.byteLength(line) <= maxReply) return line;
 	return JSON.stringify({ id, status: result?.status, error: "Reply exceeds size limit" }) + "\n";
@@ -240,10 +301,10 @@ export async function startSdkControl(session, parent, handle) {
 		if (closing || socket.destroyed || !Array.isArray(frame)) return socket.destroy();
 		const [action, target, id, owner, payload] = frame;
 		const write = payloadActions.has(action);
-		if (!validAction(action) || !validId(id) || target !== session || owner !== parent) return socket.destroy();
+		if (!validAction(action) || !validId(id) || (action === "members" && id !== "roster") || target !== session || owner !== parent) return socket.destroy();
 		if (frame.length !== (write ? 5 : 4) || (write && !validPayload(action, payload))) return socket.destroy();
 		const data = await handle(write ? { action, id, payload } : { action, id });
-		if (!closing && !socket.destroyed) socket.end(reply(action, id, data));
+		if (!closing && !socket.destroyed) socket.end(reply(action, id, data, payload));
 	}
 
 	const server = createServer(socket => {
@@ -297,7 +358,7 @@ function parsePayload(action, body) {
 async function main(args) {
 	const [action, session, id, parent, body] = args;
 	const write = payloadActions.has(action);
-	if (args.length !== (write ? 5 : 4) || !validAction(action) || !validId(id)) throw new Error("Invalid arguments");
+	if (args.length !== (write ? 5 : 4) || !validAction(action) || !validId(id) || (action === "members" && id !== "roster")) throw new Error("Invalid arguments");
 	const payload = write ? parsePayload(action, body) : undefined;
 	const dir = endpoint(session, parent);
 	const path = dir + "/control";
@@ -313,6 +374,13 @@ async function main(args) {
 		socket.write(JSON.stringify(write ? [action, session, id, parent, payload] : [action, session, id, parent]) + "\n");
 		const result = await response;
 		if (result?.id !== id || !validId(result.status)) throw new Error("SDK task is unavailable");
+		if (action === "members") {
+			const projected = publicCommand(action, id, result, payload);
+			if (result.status !== "idle" || (result.ok !== true && !(typeof result.error === "string" && result.error.trim())) ||
+				(result.ok === true && projected.error)) throw new Error("SDK members was not acknowledged");
+			console.log(JSON.stringify(projected));
+			return;
+		}
 		if (action === "transfer" && !isTransferAck(result) && !(typeof result.error === "string" && result.error.trim())) {
 			throw new Error("SDK transfer was not acknowledged");
 		}

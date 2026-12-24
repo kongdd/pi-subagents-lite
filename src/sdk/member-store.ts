@@ -6,6 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 export type MemberScope = { session: string; cwd: string };
 export type StoredMember = { id: string; checkpoint: Buffer; metadata: Buffer };
 export type MemberClaim = StoredMember & { token: string };
+export type MemberMove = StoredMember & { source?: { index: string; data: string } };
+export type LifecycleRecord = { memberId: string; version: string; archived: boolean; data: Buffer; resumeIds: string[] };
 
 // Session and canonical cwd are supplied by the caller. Hashing avoids storing their paths in the index.
 function scopeKey(scope: MemberScope): string {
@@ -37,13 +39,25 @@ export function openMemberStore(path: string) {
 	}
 
 	const db = new DatabaseSync(file);
+	let writer: DatabaseSync | undefined;
 	try {
 		db.exec(`PRAGMA busy_timeout = 5000;
 			CREATE TABLE IF NOT EXISTS members (key TEXT PRIMARY KEY, bytes BLOB NOT NULL);
 			CREATE TABLE IF NOT EXISTS session_members (
 				scope TEXT NOT NULL, id TEXT NOT NULL, checkpoint BLOB NOT NULL,
 				metadata BLOB NOT NULL, claim TEXT, PRIMARY KEY (scope, id)
-			)`);
+			);
+			CREATE TABLE IF NOT EXISTS session_tasks (
+				scope TEXT NOT NULL, id TEXT NOT NULL, metadata BLOB NOT NULL, PRIMARY KEY (scope, id)
+			);
+			CREATE TABLE IF NOT EXISTS lifecycle (scope TEXT NOT NULL, memberId TEXT NOT NULL, version TEXT NOT NULL, archived INTEGER NOT NULL, data BLOB NOT NULL, resumes TEXT NOT NULL, PRIMARY KEY(scope, memberId));
+			CREATE TABLE IF NOT EXISTS blocked (scope TEXT NOT NULL, id TEXT NOT NULL, memberId TEXT NOT NULL, PRIMARY KEY(scope, id, memberId));
+			CREATE TABLE IF NOT EXISTS member_revision (scope TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(scope, id));
+			CREATE TRIGGER IF NOT EXISTS member_claim_revision AFTER UPDATE OF claim ON session_members BEGIN
+				INSERT INTO member_revision VALUES (OLD.scope, OLD.id, 1) ON CONFLICT(scope, id) DO UPDATE SET revision = revision + 1;
+			END;`);
+		const rememberTask = db.prepare("INSERT INTO session_tasks (scope, id, metadata) VALUES (?, ?, ?) ON CONFLICT(scope, id) DO NOTHING");
+		const listTasks = db.prepare("SELECT id, metadata FROM session_tasks WHERE scope = ? ORDER BY id");
 		const insert = db.prepare("INSERT INTO members (key, bytes) VALUES (?, ?) ON CONFLICT(key) DO NOTHING");
 		const select = db.prepare("SELECT bytes FROM members WHERE key = ?");
 		const keys = db.prepare("SELECT key FROM members ORDER BY key");
@@ -55,14 +69,74 @@ export function openMemberStore(path: string) {
 			CASE WHEN metadata <> ? THEN 'changed' WHEN claim IS NOT NULL THEN 'claimed' END AS unavailable,
 			CASE WHEN metadata = ? AND claim IS NULL THEN checkpoint END AS checkpoint
 			FROM session_members WHERE scope = ? AND id = ?`);
-		const claimMember = db.prepare("UPDATE session_members SET claim = ? WHERE scope = ? AND id = ? AND claim IS NULL RETURNING checkpoint, metadata");
+		const claimMember = db.prepare("UPDATE session_members SET claim = ? WHERE scope = ? AND id = ? AND claim IS NULL AND NOT EXISTS (SELECT 1 FROM blocked WHERE blocked.id = session_members.id AND blocked.scope = session_members.scope) RETURNING checkpoint, metadata");
 		const releaseMember = db.prepare("UPDATE session_members SET claim = NULL WHERE scope = ? AND id = ? AND claim = ?");
+		const consumeMember = db.prepare("DELETE FROM session_members WHERE scope = ? AND id = ? AND claim = ?");
 		const replaceMember = db.prepare("UPDATE session_members SET id = ?, checkpoint = ?, metadata = ?, claim = NULL WHERE scope = ? AND id = ? AND claim = ?");
 		function peek(key: string): Buffer | undefined {
 			const row = select.get(key) as { bytes: Uint8Array } | undefined;
 			return row ? Buffer.from(row.bytes) : undefined;
 		}
 		return {
+			acquireWriter(scope: MemberScope) {
+				if (writer) throw new Error("Writer lease already held.");
+				const lockFile = `${file}.${scopeKey(scope)}.writer`;
+				const lockFd = openSync(lockFile, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+				try {
+					const stat = fstatSync(lockFd);
+					if (!stat.isFile() || stat.nlink !== 1 || (typeof process.getuid === "function" && stat.uid !== process.getuid())) throw new Error("Invalid writer lease file.");
+					fchmodSync(lockFd, 0o600);
+				} finally { closeSync(lockFd); }
+				const lease = new DatabaseSync(lockFile);
+				try { lease.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE"); writer = lease; }
+				catch (error) { lease.close(); throw error; }
+			},
+			lifecycle(scope: MemberScope): LifecycleRecord[] {
+				const rows = db.prepare("SELECT memberId, version, archived, data, resumes FROM lifecycle WHERE scope = ?").all(scopeKey(scope)) as { memberId: string; version: string; archived: number; data: Uint8Array; resumes: string }[];
+				return rows.map(row => ({ memberId: row.memberId, version: row.version, archived: !!row.archived, data: Buffer.from(row.data), resumeIds: JSON.parse(row.resumes) }));
+			},
+			isBlocked(id: string) { return !!db.prepare("SELECT 1 FROM blocked WHERE id = ? LIMIT 1").get(id); },
+			revision(scope: MemberScope, ids: string[]) {
+				const query = db.prepare("SELECT revision FROM member_revision WHERE scope = ? AND id = ?");
+				const key = scopeKey(scope);
+				return ids.map(id => [id, (query.get(key, id) as { revision: number } | undefined)?.revision ?? 0]);
+			},
+			commitLifecycle(scope: MemberScope, record: LifecycleRecord, expectedVersion: string | null, expectedRevision?: string, moves: MemberMove[] = []): boolean {
+				const key = scopeKey(scope);
+				db.exec("BEGIN IMMEDIATE");
+				try {
+					const current = db.prepare("SELECT version FROM lifecycle WHERE scope = ? AND memberId = ?").get(key, record.memberId) as { version: string } | undefined;
+					const revisions = db.prepare("SELECT revision FROM member_revision WHERE scope = ? AND id = ?");
+					const revision = JSON.stringify(record.resumeIds.map(id => [id, (revisions.get(key, id) as { revision: number } | undefined)?.revision ?? 0]));
+					const members = db.prepare("SELECT id, metadata, claim FROM session_members WHERE scope = ?").all(key) as { id: string; metadata: Uint8Array; claim: string | null }[];
+					const conflict = members.some(row => {
+						let memberId: unknown;
+						try { memberId = JSON.parse(Buffer.from(row.metadata).toString()).memberId; } catch { return record.resumeIds.includes(row.id); }
+						return (memberId === record.memberId || record.resumeIds.includes(row.id)) && (row.claim !== null || !record.resumeIds.includes(row.id));
+					});
+					if ((current?.version ?? null) !== expectedVersion || conflict || (expectedRevision !== undefined && revision !== expectedRevision)) { db.exec("ROLLBACK"); return false; }
+					// A foreground checkpoint and its archive flag must move together, or not at all.
+					for (const { id, checkpoint, metadata, source } of moves) {
+						if (!record.archived || !record.resumeIds.includes(id) ||
+							(source && (!remove.run(source.data).changes || !remove.run(source.index).changes)) ||
+							!saveMember.run(key, id, checkpoint, metadata).changes) {
+							db.exec("ROLLBACK");
+							return false;
+						}
+					}
+					db.prepare("INSERT INTO lifecycle VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(scope, memberId) DO UPDATE SET version=excluded.version, archived=excluded.archived, data=excluded.data, resumes=excluded.resumes").run(key, record.memberId, record.version, Number(record.archived), record.data, JSON.stringify(record.resumeIds));
+					db.prepare("DELETE FROM blocked WHERE scope = ? AND memberId = ?").run(key, record.memberId);
+					if (record.archived) for (const id of record.resumeIds) db.prepare("INSERT INTO blocked VALUES (?, ?, ?)").run(key, id, record.memberId);
+					db.exec("COMMIT"); return true;
+				} catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
+			},
+			rememberTask(scope: MemberScope, id: string, metadata: Buffer): boolean {
+				return rememberTask.run(scopeKey(scope), id, metadata).changes === 1;
+			},
+			listTasks(scope: MemberScope): { id: string; metadata: Buffer }[] {
+				return (listTasks.all(scopeKey(scope)) as { id: string; metadata: Uint8Array }[])
+					.map(row => ({ id: row.id, metadata: Buffer.from(row.metadata) }));
+			},
 			/** Atomically persist a completed checkpoint and its list metadata; never overwrite an existing id. */
 			saveMember(scope: MemberScope, member: StoredMember): boolean {
 				return saveMember.run(scopeKey(scope), member.id, member.checkpoint, member.metadata).changes === 1;
@@ -95,6 +169,10 @@ export function openMemberStore(path: string) {
 			releaseMember(scope: MemberScope, id: string, token: string): boolean {
 				return releaseMember.run(scopeKey(scope), id, token).changes === 1;
 			},
+			/** Consume a completed claim when there is no replacement checkpoint. */
+			consumeMember(scope: MemberScope, id: string, token: string): boolean {
+				return consumeMember.run(scopeKey(scope), id, token).changes === 1;
+			},
 			/** Replace the claimed checkpoint atomically; a conflicting new id leaves the claim intact. */
 			replaceMember(scope: MemberScope, id: string, token: string, member: StoredMember): boolean {
 				return replaceMember.run(member.id, member.checkpoint, member.metadata, scopeKey(scope), id, token).changes === 1;
@@ -122,6 +200,7 @@ export function openMemberStore(path: string) {
 				remove.run(key);
 			},
 			close(): void {
+				writer?.close();
 				db.close();
 			},
 		};

@@ -39,7 +39,7 @@ function related(sender: Entry, receiver: Entry) {
 }
 
 function active(entry?: Entry): entry is Entry & { sdk: Address } {
-	return !!entry?.sdk && entry.child.status === "running" &&
+	return !!entry?.sdk?.controller && entry.child.status === "running" &&
 		!entry.sdk.controller.signal.aborted && !entry.sdk.jobSignal?.aborted;
 }
 
@@ -86,18 +86,22 @@ export function createTaskMail(entries: () => Entry[], signal?: (from: number, t
 		if (senderId && !active(sender)) throw new Error("Sender is no longer active.");
 		const from = sender?.sdk;
 		const body = JSON.stringify([text, replyTo]);
-		const previous = from && outbox.get(from)?.get(key);
+		const masterTarget = !senderId && rows.find(e => e.number === target)?.sdk;
+		const previous = from ? outbox.get(from)?.get(key) : masterTarget && fromMaster.get(masterTarget)?.get(key);
 		if (previous) {
 			if (previous.target !== target || previous.body !== body) throw new Error("Message request ID reused with different arguments.");
 			return previous.receipt;
 		}
 		const help = from && target === master;
 		const byId = sender && rows.find(e => e.sdk?.id === target);
-		const matches = help ? [] : (byId ? [byId] : rows).filter(e => e.sdk && !e.sdk.room && (sender && from
+		const idTarget = typeof target === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(target);
+		const matches = help || (idTarget && !byId) ? [] : (byId ? [byId] : rows).filter(e => active(e) && !e.sdk.room && (sender && from
 			? related(sender, e) && (e === byId || target === (e.sdk.member ?? e.child.agent) ||
 				!e.sdk.parentId && from.parentId === e.sdk.id && target === e.child.agent)
 			: e.number === target));
 		const dest = matches.length === 1 ? matches[0] : undefined;
+		if (!dest && sender && rows.some(e => !active(e) && e.sdk && !e.sdk.room && related(sender, e) &&
+			(e.sdk.id === target || (e.sdk.member ?? e.child.agent) === target))) throw new Error("Recipient is not active.");
 		const owner = from ?? dest?.sdk;
 		if (help && !notify) throw new Error("Master messaging is unavailable for this task.");
 		if (!owner || (!help && !dest?.sdk)) throw new Error("No unique authorized recipient for this task.");

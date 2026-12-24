@@ -1,13 +1,14 @@
 {
   "name": "pi-subagents-lite",
   "version": "0.1.0",
-  "description": "Pi subagent tool with dynamically discovered user agents",
+  "description": "Pi subagents: delegate simple tasks to worker and complex tasks to leader with an explicit team.",
   "type": "module",
   "license": "MIT",
   "keywords": ["pi-package"],
   "files": ["src", "agents", "LICENSE", "README.md"],
   "scripts": {
-    "test": "bun test"
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json"
   },
   "pi": {
     "extensions": ["./src/extension.ts"]
@@ -21,5 +22,15 @@
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "@types/proper-lockfile": "^4.1.4",
+    "bun-types": "1.5.0",
+    "typescript": "6.0.3"
+  },
+  "patchedDependencies": {
+    "gaxios@7.3.1": "patches/gaxios@7.3.1.patch",
+    "bun-types@1.5.0": "patches/bun-types@1.5.0.patch"
   }
 }

@@ -1,12 +1,18 @@
+import { randomUUID } from "node:crypto";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { createChildrenLabel, type ChildProgress } from "./children-label.ts";
+import { createChildrenLabel, type ChildProgress, type RosterMember } from "./children-label.ts";
 import { inboxes } from "../sdk/instructions.ts";
 import { taskFlows } from "../sdk/task-flow.ts";
+import type { MemberHistory } from "../sdk/member-history.ts";
+import type { MemberMatch } from "../sdk/member-pool.ts";
 import { createTaskMail, enqueueCompletion } from "../sdk/task-mail.ts";
 import type { LiveModel } from "../sdk/live-model.ts";
 import { modelReference } from "../agents/agents.ts";
+import { publicMemberState, type MemberState } from "../sdk/sdk-control.mjs";
+
+export type { MemberState } from "../sdk/sdk-control.mjs";
 
 type Child = {
 	agent: string;
@@ -29,7 +35,9 @@ export type StoredTask = {
 	job: string;
 	number: number;
 	id: string;
+	parentId?: string;
 	member?: string;
+	memberId?: string;
 	task: string;
 	agent: string;
 	model?: string;
@@ -37,6 +45,10 @@ export type StoredTask = {
 	usage: Child["usage"];
 	contextPercent?: number;
 	ended?: number;
+	match?: MemberMatch;
+	index?: number;
+	status?: string;
+	answer?: string;
 };
 
 export function parseStoredTask(bytes: Buffer): StoredTask | undefined {
@@ -48,14 +60,32 @@ export function parseStoredTask(bytes: Buffer): StoredTask | undefined {
 		const nonnegative = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
 		if (!value || typeof value !== "object" || !text(value.job, 128) || !text(value.id, 128) ||
 			!Number.isSafeInteger(value.number) || value.number < 1 || !text(value.task, 32768) || !text(value.agent, 256) ||
-			!optionalText(value.member, 256) || !optionalText(value.model, 256) ||
+			!optionalText(value.member, 256) || !optionalText(value.memberId, 128) || !optionalText(value.parentId, 128) || !optionalText(value.model, 256) ||
 			!(value.reusedFrom === undefined || value.reusedFrom === true ||
 				(Number.isSafeInteger(value.reusedFrom) && value.reusedFrom > 0)) ||
+			(value.index !== undefined && (!Number.isSafeInteger(value.index) || value.index < 0 || value.index >= 256)) ||
+			(value.status !== undefined && !completionStates.has(value.status)) ||
+			(value.answer !== undefined && (typeof value.answer !== "string" || value.answer.length > 4096)) ||
 			(value.ended !== undefined && !nonnegative(value.ended)) ||
 			(value.contextPercent !== undefined && !nonnegative(value.contextPercent)) ||
 			!value.usage || ![value.usage.turns, value.usage.input, value.usage.output, value.usage.cacheRead, value.usage.cacheWrite].every(nonnegative)) return;
+		const match = value.match;
+		if (match && (!text(match.cwd, 64) || !text(match.agent, 64) || !Array.isArray(match.refs) || !match.refs.every(ref => typeof ref === "string"))) {
+			delete value.match;
+		}
 		return value;
 	} catch { return; }
+}
+
+export function parseTaskHistory(bytes: Buffer): StoredTask | undefined {
+	const saved = parseStoredTask(bytes);
+	if (!saved || !Number.isSafeInteger(saved.index) || saved.index! < 0 || saved.index! >= 256 ||
+		!completionStates.has(saved.status ?? "") || typeof saved.answer !== "string" || saved.answer.length > 4096 ||
+		saved.ended === undefined) return;
+	const keys = new Set(["job", "index", "number", "id", "parentId", "member", "memberId", "task", "agent", "model", "reusedFrom", "usage", "contextPercent", "ended", "status", "answer"]);
+	if (Object.keys(saved).some(key => !keys.has(key)) ||
+		Object.keys(saved.usage).some(key => !["turns", "input", "output", "cacheRead", "cacheWrite"].includes(key))) return;
+	return saved;
 }
 
 type Discussion = (action: string, payload: unknown) => Record<string, unknown>;
@@ -63,7 +93,8 @@ type Control = {
 	id: string;
 	parentId?: string;
 	member?: string;
-	controller: AbortController;
+	memberId?: string;
+	controller?: AbortController;
 	jobSignal?: AbortSignal;
 	background?: boolean;
 	team?: boolean;
@@ -90,8 +121,8 @@ export type Entry = {
 	foreground?: boolean;
 };
 
-function canCancel(entry: Entry): entry is Entry & { sdk: Control } {
-	return !!entry.sdk && !entry.sdk.controller.signal.aborted && !entry.sdk.jobSignal?.aborted &&
+function canCancel(entry: Entry): entry is Entry & { sdk: Control & { controller: AbortController } } {
+	return !!entry.sdk?.controller && !entry.sdk.controller.signal.aborted && !entry.sdk.jobSignal?.aborted &&
 		(entry.child.status === "running" || entry.child.status === "pending");
 }
 
@@ -246,6 +277,7 @@ function steer(entry: Entry, payload: unknown, interrupt = false) {
 export function createTasksView(fallbackCompletion?: (text: string) => void) {
 	let api: Pick<ExtensionAPI, "exec" | "sendMessage"> | undefined;
 	let ui: ExtensionContext["ui"] | undefined;
+	let subagentsEnabled = true;
 	const receipts: Parameters<ExtensionContext["ui"]["notify"]>[] = [];
 	const warnings: string[] = [];
 	function flushNotices() {
@@ -258,8 +290,17 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 	const tasks = new Map<string, JobEntries>();
 	// Restored and finalized foreground jobs can be removed once all entries move out.
 	const publishing = new WeakSet<JobEntries>();
+	const archived = new WeakMap<Entry, { saved: StoredTask; resumeId: string; readHistory: () => MemberHistory; action?: string }>();
 	// Keep lineage independent of mutable results and bounded across long sessions.
-	const origins = new Map<string, number>();
+	const origins = new Map<string, { number: number; member?: string; memberId?: string }>();
+	const foregroundHistory = new Map<string, StoredTask>();
+	const foregroundTasks = new Map<string, { memberId?: string; id: string; n: number; name: string; role: string; status: string; parentId?: string; resumeId?: string }>();
+	const foregroundRows: { job: string; index: number; id: string }[] = [];
+	const readOnly = new WeakSet<Entry>();
+	const syntheticIdentity = new WeakSet<Entry>();
+	const continued = new WeakMap<Entry, Entry>();
+	const continuation = new WeakSet<Entry>();
+	const consumed = new WeakSet<Entry>();
 	const allEntries = () => [...tasks.values()].flat().filter(entry => entry !== null);
 	const signals: [number, number, number][] = [];
 	let sequence = 0;
@@ -270,6 +311,13 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 	};
 	const sendMessage = createTaskMail(allEntries, signal);
 	let next = 1;
+	let rememberTask: ((saved: StoredTask) => void) | undefined;
+	let memberState: ((memberId: string) => MemberState | undefined) | undefined;
+	let rosterMembers: (() => { memberId: string; name: string; role: string }[]) | undefined;
+	let executeReorganization: ((args: unknown) => unknown) | undefined;
+	const rosterChanges = new Map<string, { value: string; order: number }>();
+	let rosterOrder = 0;
+	const restored = new Map<string, Map<number, StoredTask>>();
 	let session = 0;
 	let label: ReturnType<typeof createChildrenLabel> | undefined;
 	const priority = (child: Child) => child.status === "running" ? 2 : child.status === "pending" ? 1 : 0;
@@ -296,6 +344,8 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 		...(transferable(entry) && { transferable: true as const }),
 		...(acceptsTransfers(entry) && { acceptsTransfers: true as const }),
 		...(entry.sdk?.member && { member: labelPreview(entry.sdk.member, 80) }),
+		...(entry.sdk?.memberId && { memberId: entry.sdk.memberId }),
+		...(!entry.sdk?.room && entry.sdk?.memberId && memberState && publicMemberState(entry.sdk.memberId, memberState(entry.sdk.memberId))),
 		...(entry.reusedFrom !== undefined && { reusedFrom: entry.reusedFrom }),
 		...seatMeta(entry.sdk),
 		agent: labelPreview(entry.child.agent, 40),
@@ -310,6 +360,88 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 		contextPercent: entry.child.contextPercent,
 	});
 	const snapshot = () => visible().map(progress);
+	const roster = (children: ChildProgress[]): RosterMember[] => {
+		const visibleIds = new Set(children.filter(child => child.backend === "sdk" && !child.room).map(child => child.memberId));
+		return (rosterMembers?.() ?? []).flatMap(person => {
+			if (visibleIds.has(person.memberId)) return [];
+			const state = publicMemberState(person.memberId, memberState?.(person.memberId));
+			return state ? [{ memberId: person.memberId, member: labelPreview(person.name, 80), agent: labelPreview(person.role, 40), ...state }] : [];
+		}).sort((a, b) => Number(b.managerId !== null) - Number(a.managerId !== null) ||
+			(rosterChanges.get(b.memberId)?.order ?? 0) - (rosterChanges.get(a.memberId)?.order ?? 0));
+	};
+	function memberTasks() {
+		const rows = allEntries().flatMap(entry => {
+			const sdk = entry.sdk;
+			if (!sdk || sdk.room || sdk.discussion) return [];
+			return [{ memberId: syntheticIdentity.has(entry) ? undefined : sdk.memberId, id: sdk.id, n: entry.number, name: sdk.member ?? entry.child.agent,
+				role: entry.child.agent, status: entry.child.status, parentId: sdk.parentId, resumeId: entry.child.resumeId }];
+		});
+		const ids = new Set(rows.map(row => row.id));
+		const add = (saved: StoredTask, resumeId?: string) => {
+			if (ids.has(saved.id)) return;
+			rows.push({ memberId: saved.memberId, id: saved.id, n: saved.number, name: saved.member ?? saved.agent,
+				role: saved.agent, status: saved.status ?? "completed", parentId: saved.parentId, resumeId });
+			ids.add(saved.id);
+		};
+		for (const row of foregroundTasks.values()) {
+			if (!ids.has(row.id)) { rows.push({ ...row, memberId: row.memberId, parentId: row.parentId, resumeId: row.resumeId }); ids.add(row.id); }
+		}
+		for (const [resumeId, saved] of foregroundHistory) add(saved, resumeId);
+		for (const job of restored.values()) for (const saved of job.values()) add(saved);
+		return rows;
+	}
+	function reorganization(children: ChildProgress[], members: RosterMember[]) {
+		if (!executeReorganization) return;
+		const entries = allEntries().filter(entry => entry.sdk);
+		const published = children.filter(child => child.backend === "sdk");
+		const people = rosterMembers?.() ?? [];
+		const tasks = memberTasks();
+		const managers = new Map(entries.filter(entry => !entry.sdk!.room && !entry.sdk!.discussion).map(entry => [entry.sdk!.id, entry]));
+		const ids = new Set<string>(), numbers = new Set<number>(), personIds = new Set<string>(), activeMembers = new Set<string>();
+		const visibleIds = new Set(published.filter(child => !child.room).map(child => child.memberId));
+		const extraMembers = people.filter(person => !visibleIds.has(person.memberId)).length;
+		const text = (value: unknown) => typeof value === "string" && value.trim().length > 0;
+		let complete = !!memberState && !!rosterMembers && entries.length === published.length &&
+			entries.length <= SDK_LABEL_LIMIT && extraMembers <= 128 && members.length === extraMembers;
+		for (const entry of entries) {
+			const sdk = entry.sdk!;
+			if (syntheticIdentity.has(entry) || !validRoomId.test(sdk.id) || ids.has(sdk.id) || !integerAtLeast(entry.number, 1) || numbers.has(entry.number) ||
+				(sdk.parentId !== undefined && (!validRoomId.test(sdk.parentId) || sdk.parentId === sdk.id)) ||
+				!text(entry.child.agent) || !["pending", "running", "completed", "failed", "partial", "aborted", "skipped"].includes(entry.child.status)) complete = false;
+			ids.add(sdk.id); numbers.add(entry.number);
+			if (sdk.room || sdk.discussion) {
+				if (!sdk.room || !validRoomId.test(sdk.room)) complete = false;
+			} else {
+				const state = sdk.memberId && publicMemberState(sdk.memberId, memberState?.(sdk.memberId));
+				const teamMember = !!sdk.parentId || people.some(person => person.memberId === sdk.memberId);
+				if (!sdk.memberId || (teamMember && !state && (entry.child.status === "running" || entry.child.status === "pending"))) complete = false;
+				if (entry.child.status === "running" || entry.child.status === "pending") {
+					if ((state && state.memberState !== "busy") || !sdk.memberId || activeMembers.has(sdk.memberId)) complete = false;
+					if (sdk.memberId) activeMembers.add(sdk.memberId);
+				}
+			}
+		}
+		for (const task of tasks) {
+			const teamMember = !!task.parentId || people.some(person => person.memberId === task.memberId);
+			if (!task.memberId || (teamMember && !publicMemberState(task.memberId, memberState?.(task.memberId)) && (task.status === "running" || task.status === "pending"))) complete = false;
+		}
+		for (const person of people) {
+			if (!validRoomId.test(person.memberId) || personIds.has(person.memberId) || !text(person.name) || !text(person.role) ||
+				!publicMemberState(person.memberId, memberState?.(person.memberId))) complete = false;
+			personIds.add(person.memberId);
+		}
+		for (const memberId of new Set([...personIds, ...tasks.flatMap(task => task.memberId ? [task.memberId] : [])])) {
+			const visited = new Set([memberId]);
+			let managerId = memberState?.(memberId)?.managerId;
+			while (managerId) {
+				const manager = managers.get(managerId);
+				if (!manager?.sdk?.memberId || visited.has(manager.sdk.memberId)) { complete = false; break; }
+				visited.add(manager.sdk.memberId);
+				managerId = memberState?.(manager.sdk.memberId)?.managerId;
+			}
+		}
+		return { version: 1 as const, complete, tasks: entries.length, members: extraMembers };
+	}
 	function parentNumber(entry: Entry) {
 		if (entry.parentNumber) return entry.parentNumber;
 		if (!entry.sdk?.parentId) return 0;
@@ -317,15 +449,21 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 	}
 	function rememberOrigin(entry: Entry, child: Child) {
 		if (!entry.sdk) return;
-		if (child.reusedFrom && entry.reusedFrom === undefined) entry.reusedFrom = origins.get(child.reusedFrom) ?? true;
+		if (child.reusedFrom && entry.reusedFrom === undefined) entry.reusedFrom = origins.get(child.reusedFrom)?.number ?? true;
 		if (child.resumeId && !origins.has(child.resumeId)) {
-			origins.set(child.resumeId, typeof entry.reusedFrom === "number" ? entry.reusedFrom : entry.number);
+			origins.set(child.resumeId, { number: typeof entry.reusedFrom === "number" ? entry.reusedFrom : entry.number,
+				member: entry.sdk.member, memberId: entry.sdk.memberId });
 			if (origins.size > 256) origins.delete(origins.keys().next().value!);
 		}
 	}
-	function updateEntry(id: string, entry: Entry, child: Child) {
+	function updateEntry(id: string, index: number, entry: Entry, child: Child) {
 		const now = Date.now();
 		entry.child = child;
+		if (child.status !== "running" && child.status !== "pending") {
+			const source = continued.get(entry);
+			if (source && child.status === "completed") consumed.add(source);
+			continued.delete(entry);
+		}
 		rememberOrigin(entry, child);
 		if (child.status === "running" && child.usage.turns >= 5 && entry.checked !== child.usage.turns) {
 			entry.checked = child.usage.turns;
@@ -338,7 +476,19 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 		}
 		if (child.status === "running") entry.started ??= now;
 		else if (child.status !== "pending" && entry.ended === undefined) {
-			entry.ended = now;
+			entry.ended = archived.get(entry)?.saved.ended ?? now;
+			if (entry.sdk && !entry.sdk.room && completionStates.has(child.status)) {
+				const message = child.messages.findLast(m => m.role === "assistant");
+				const answer = message?.content.flatMap(p => p.type === "text" ? [p.text] : []).join("\n") || child.summary || "";
+				const archivedEntry = archived.get(entry);
+				if (archivedEntry) archivedEntry.saved.answer = stripTerminalSequences(answer.slice(0, 4096));
+				rememberTask?.({ job: id, index, number: entry.number, id: entry.sdk.id, parentId: entry.sdk.parentId,
+					member: entry.sdk.member, memberId: entry.sdk.memberId, task: entry.task, agent: child.agent,
+					model: child.model, reusedFrom: entry.reusedFrom, usage: { turns: child.usage.turns, input: child.usage.input,
+						output: child.usage.output, cacheRead: child.usage.cacheRead, cacheWrite: child.usage.cacheWrite },
+					contextPercent: child.contextPercent, ended: entry.ended, status: child.status,
+					answer: stripTerminalSequences(answer.slice(0, 4096)) });
+			}
 			const parent = parentNumber(entry);
 			// A transferred member's signal belongs to actual completion mail, not the status update.
 			if (entry.sdk && !entry.transferred && parent !== undefined) signal(entry.number, parent);
@@ -410,8 +560,19 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 		return true;
 	}
 	function control({ action, id, payload }: { action: string; id: string; payload?: unknown }) {
+		if (action === "members" && id === "roster") {
+			if (!executeReorganization) return { status: "idle", error: "Reorganization unavailable." };
+			try {
+				const children = snapshot();
+				if (!reorganization(children, roster(children))?.complete) throw new Error("Incomplete member snapshot; refresh and try again.");
+				return { status: "idle", ok: true, result: executeReorganization(payload) };
+			} catch (error) {
+				return { status: "idle", error: error instanceof Error ? error.message : "Reorganization failed." };
+			}
+		}
 		// Only fill an empty Pi editor. The user reviews and submits the roster in the master session.
 		if (action === "draft") {
+			if (!subagentsEnabled) return { status: "idle", error: "派工已关闭，请先执行 /subagents on。" };
 			if (id !== "master" || !ui?.getEditorText || !ui.setEditorText) return;
 			if (!isObject(payload) || typeof payload.text !== "string" || !payload.text.trim() || Buffer.byteLength(payload.text) > 8192) {
 				return { status: "idle", error: "Invalid Swarm draft." };
@@ -570,7 +731,18 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 		for (const entry of allEntries()) if (selected.has(entry) && cancel(entry)) count++;
 		ctx.ui.notify(`Cancellation requested for ${count} SDK task(s).`, "info");
 	}
-	const changed = () => label?.changed();
+	const changed = () => {
+		if (rosterMembers) {
+			const members = rosterMembers();
+			const ids = new Set(members.map(person => person.memberId));
+			for (const id of rosterChanges.keys()) if (!ids.has(id)) rosterChanges.delete(id);
+			for (const person of members) {
+				const value = JSON.stringify([person.name, person.role, memberState?.(person.memberId)]);
+				if (rosterChanges.get(person.memberId)?.value !== value) rosterChanges.set(person.memberId, { value, order: ++rosterOrder });
+			}
+		}
+		label?.changed();
+	};
 	const command = {
 		description: "List subagents, show usage (/tasks N), or steer or resume a worker (/tasks N text)",
 		handler: async (args, ctx, resume?: (id: string, task: string) => Promise<void>) => {
@@ -586,7 +758,13 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 				const tokens = `input ${u.input}, output ${u.output}, cache read ${u.cacheRead}, cache write ${u.cacheWrite}`;
 				return ctx.ui.notify(`${taskLine(entry)}\nTurns: ${u.turns} | ${child.contextPercent === undefined ? `Tokens: ${tokens}` : `Context: ${child.contextPercent}%`}`, "info");
 			}
-			if ((child.terminal || entry.sdk) && child.resumeId && resume) return resume(child.resumeId, match[2]);
+			if ((child.terminal || entry.sdk) && child.resumeId && resume) {
+				if (entry.sdk && (consumed.has(entry) || entries.some(other => other !== entry && other.child.reusedFrom === child.resumeId &&
+					!["failed", "aborted", "partial", "skipped"].includes(other.child.status)))) {
+					return ctx.ui.notify(`Task #${number} has been continued; its history is read-only.`, "warning");
+				}
+				return resume(child.resumeId, match[2]);
+			}
 			const send = inboxes.get(child);
 			if (!send || child.status !== "running") {
 				const hint = child.status === "pending" ? "Wait until it starts." : "Use resume if a checkpoint is available.";
@@ -619,8 +797,44 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 			}
 		},
 	} satisfies Parameters<ExtensionAPI["registerCommand"]>[1];
-	return {
+	function restoreForeground(saved: StoredTask, resumeId?: string): void {
+		if (!view.restoreMember(saved, resumeId, () => ({ unavailable: saved.answer || "(no output)" }), saved.answer || "—")) return;
+		readOnly.add(tasks.get(saved.job)![saved.index!]!);
+		foregroundRows.push({ job: saved.job, index: saved.index!, id: saved.id });
+		if (foregroundRows.length > 256) {
+			const oldest = foregroundRows.shift()!;
+			const entries = tasks.get(oldest.job);
+			if (entries?.[oldest.index]?.sdk?.id === oldest.id) {
+				entries[oldest.index] = null;
+				if (entries.every(entry => entry === null)) tasks.delete(oldest.job);
+			}
+		}
+	}
+	const view = {
 		command,
+		changed,
+		memberTasks,
+		setSubagentsEnabled(enabled: boolean) { subagentsEnabled = enabled; changed(); },
+		setReorganization(execute: (args: unknown) => unknown) { executeReorganization = execute; changed(); },
+		setMemberState(lookup: (memberId: string) => MemberState | undefined) { memberState = lookup; changed(); },
+		setRosterMembers(list: () => { memberId: string; name: string; role: string }[]) { rosterMembers = list; changed(); },
+		setHistoryWriter(writer?: (saved: StoredTask) => void) { rememberTask = writer; },
+		restoreHistory(saved: StoredTask) {
+			let job = restored.get(saved.job);
+			if (!job) restored.set(saved.job, job = new Map());
+			job.set(saved.index!, saved);
+			if (allEntries().some(entry => entry.sdk?.id === saved.id)) return;
+			view.restoreMember(saved, undefined, () => ({ unavailable: saved.answer || "(no output)" }), saved.answer || "—");
+		},
+		historicalStatus(job: string, index = 0) {
+			const entry = tasks.get(job)?.[index];
+			if (entry && readOnly.has(entry)) return { taskIndex: index, n: entry.number, agent: entry.child.agent,
+				status: entry.child.status, conclusion: short(entry.child.summary || "(no output)", 240) };
+			const saved = restored.get(job)?.get(index);
+			if (!saved) return;
+			return { taskIndex: index, n: saved.number, agent: saved.agent, status: saved.status,
+				conclusion: short(saved.answer || "(no output)", 240) };
+		},
 		killAgents,
 		manage,
 		transfer,
@@ -642,7 +856,7 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 			const terminal = herdrParent(ctx?.mode);
 			if (!terminal) return;
 			const draft = typeof ui?.getEditorText === "function" && typeof ui.setEditorText === "function";
-			label = createChildrenLabel(exec, terminal, snapshot, control, () => signals, draft);
+			label = createChildrenLabel(exec, terminal, snapshot, control, () => signals, draft, roster, reorganization, () => subagentsEnabled);
 			changed();
 		},
 		detach() {
@@ -656,22 +870,31 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 			if (label && entry) return { taskIndex, n: entry.number, ...(activeFlow(entry) && { flow: activeFlow(entry)?.state }), ...(entry.child.terminal && { address: `terminal:${entry.child.terminal}` }) };
 		},
 		/** Transfer a successfully resumed member's identity to its new task. */
-		continueMember(resumeId: string, job: string, index: number) {
+		continueMember(resumeId: string, job: string, index: number, claimed?: StoredTask) {
 			const target = tasks.get(job)?.[index];
 			if (!target?.sdk) return;
-			for (const [oldJob, entries] of tasks) {
-				const oldIndex = entries.findIndex(entry => entry?.sdk && entry !== target &&
-					entry.child.status === "completed" && entry.child.resumeId === resumeId);
-				const old = entries[oldIndex];
-				if (!old?.sdk) continue;
-				target.number = old.number;
-				target.sdk.id = old.sdk.id;
-				target.sdk.member = old.sdk.member;
-				// Later snapshots still use the original result indices, even in the same chain.
-				entries[oldIndex] = null;
-				if (!publishing.has(entries) && entries.every(entry => entry === null)) tasks.delete(oldJob);
-				changed();
-				return;
+			const old = allEntries().find(entry => entry.sdk && entry !== target &&
+				entry.child.status === "completed" && entry.child.resumeId === resumeId);
+			const saved = foregroundHistory.get(resumeId);
+			const source = old?.sdk ?? claimed ?? saved ?? origins.get(resumeId) ?? archived.get(target)?.saved;
+			if (!source) return;
+			continuation.add(target);
+			if (saved) {
+				restoreForeground(saved, resumeId);
+				foregroundHistory.delete(resumeId);
+			}
+			const previous = old ?? (saved && tasks.get(saved.job)?.[saved.index!]);
+			if (previous) continued.set(target, previous);
+			target.sdk.member = source.member ?? target.sdk.member;
+			target.sdk.memberId = source.memberId ?? target.sdk.memberId;
+			changed();
+		},
+		storedByResume(resumeId: string): StoredTask | undefined {
+			const foreground = foregroundHistory.get(resumeId);
+			if (foreground) return foreground;
+			for (const [job, entries] of tasks) {
+				const index = entries.findIndex(entry => entry?.child.resumeId === resumeId);
+				if (index >= 0) return this.memberSnapshot(job, resumeId, index);
 			}
 		},
 		/** Compact identity and presentation state; conversation remains in the checkpoint. */
@@ -680,26 +903,36 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 			const child = result ?? entry?.child;
 			if (!entry?.sdk || entry.sdk.room || runtimeParent(entry) || child?.status !== "completed") return;
 			return {
-				job, number: entry.number, id: entry.sdk.id, member: entry.sdk.member,
+				job, index: index ?? tasks.get(job)?.indexOf(entry), number: entry.number, id: entry.sdk.id, parentId: entry.sdk.parentId,
+				member: entry.sdk.member, memberId: entry.sdk.memberId,
 				task: entry.task, agent: child.agent, model: child.model,
 				reusedFrom: entry.reusedFrom, usage: child.usage,
 				contextPercent: child.contextPercent, ended: entry.ended ?? Date.now(),
 			};
 		},
+		markArchived(job: string, index: number, saved: StoredTask, resumeId: string, readHistory: () => MemberHistory, action?: string) {
+			const entry = tasks.get(job)?.[index];
+			if (entry) archived.set(entry, { saved, resumeId, readHistory, action });
+		},
 		/** Restore only validated completed ordinary SDK entries; never restart a task. */
-		restoreMember(saved: StoredTask, resumeId: string, readHistory: () => import("../sdk/member-history.ts").MemberHistory, action?: string) {
+		restoreMember(saved: StoredTask, resumeId: string | undefined, readHistory: () => MemberHistory, action?: string) {
+			if (saved.index !== undefined && (!Number.isSafeInteger(saved.index) || saved.index < 0 || saved.index >= 256)) return false;
+			if (saved.status !== undefined && !completionStates.has(saved.status)) return false;
 			if (allEntries().some(entry => entry.number === saved.number || entry.sdk?.id === saved.id)) return false;
 			let history: ReturnType<typeof readHistory> | undefined;
 			function historyForRequest() {
 				if (!history) {
 					history = readHistory();
+					if (history.unavailable && saved.answer) history = { unavailable: saved.answer };
 					// Status reads the same history for both the answer and conversation.
 					queueMicrotask(() => { history = undefined; });
 				}
 				return history;
 			}
+			const synthetic = !!resumeId && !saved.memberId;
+			if (synthetic) saved.memberId = randomUUID();
 			const child: Child = {
-				agent: saved.agent, model: saved.model, task: saved.task, status: "completed", resumeId,
+				agent: saved.agent, model: saved.model, task: saved.task, status: saved.status ?? "completed", resumeId,
 				usage: saved.usage, contextPercent: saved.contextPercent,
 				get messages() { return historyForRequest().messages ?? []; },
 				get summary() { return historyForRequest().unavailable; },
@@ -718,10 +951,15 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 			};
 			const entry: Entry = {
 				number: saved.number, task: saved.task, child, reusedFrom: saved.reusedFrom,
-				ended: saved.ended ?? Date.now(), sdk: { id: saved.id, member: saved.member, controller: new AbortController() },
+				ended: saved.ended ?? Date.now(), sdk: { id: saved.id, parentId: saved.parentId, member: saved.member, memberId: saved.memberId },
 			};
 			const entries = tasks.get(saved.job) ?? [];
-			entries.push(entry);
+			const index = saved.index ?? entries.length;
+			if (entries[index]) return false;
+			while (entries.length < index) entries.push(null);
+			entries[index] = entry;
+			if (!resumeId) readOnly.add(entry);
+			if (synthetic) syntheticIdentity.add(entry);
 			tasks.set(saved.job, entries);
 			next = Math.max(next, saved.number + 1);
 			rememberOrigin(entry, child);
@@ -733,7 +971,7 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 			publishing.add(entries);
 			for (let i = 0; i < children.length; i++) {
 				const previous = entries[i];
-				if (previous === null) continue;
+				if (previous === null || (previous && readOnly.has(previous))) continue;
 				const child = children[i];
 				// Keep the unexpanded task: a chain can substitute a worker's full output.
 				const entry: Entry = previous ?? { number: next++, task: child.task, child, sdk: controls?.[i] };
@@ -741,8 +979,8 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 					const parent = parentNumber(entry);
 					if (parent !== undefined) signal(parent, entry.number);
 				}
-				updateEntry(id, entry, child);
 				entries[i] = entry;
+				updateEntry(id, i, entry, child);
 			}
 			tasks.set(id, entries);
 			changed();
@@ -750,30 +988,57 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 		trackChild(job: string, sdk: Control & { parentId: string }) {
 			const entries = tasks.get(job);
 			const parent = entries?.find(entry => entry?.sdk?.id === sdk.parentId);
-			if (!entries || !parent) throw new Error("Parent task is no longer active.");
+			if (!entries || !parent || parent.ended !== undefined || !canCancel(parent)) throw new Error("Parent task is no longer active.");
 			let entry: Entry | undefined;
 			return (child: Child) => {
-				if (tasks.get(job) !== entries) return;
+				if (tasks.get(job) !== entries || entry?.ended !== undefined) return;
 				if (!entry) {
+					if (parent.ended !== undefined || !canCancel(parent)) return;
 					entry = { number: next++, parentNumber: parent.number, sdk, child, task: child.task };
 					entries.push(entry);
 					signal(parent.number, entry.number);
 				}
-				updateEntry(job, entry, child);
+				updateEntry(job, entries.indexOf(entry), entry, child);
 				changed();
 			};
 		},
-		finishForeground(id: string, preserve = false) {
+		finishForeground(id: string) {
 			const entries = tasks.get(id);
 			if (!entries) return;
 			publishing.delete(entries);
 			// Results can be finalized in place without another progress update.
-			for (const entry of entries) if (entry) rememberOrigin(entry, entry.child);
-			if (preserve && entries.some(entry => entry !== null)) return;
+			const retained: { saved: StoredTask; resumeId?: string }[] = [];
+			for (let i = 0; i < entries.length; i++) {
+				const entry = entries[i];
+				if (!entry) continue;
+				updateEntry(id, i, entry, entry.child);
+				const child = entry.child;
+				if (!entry.sdk || entry.sdk.room || runtimeParent(entry) || archived.has(entry) || !completionStates.has(child.status)) continue;
+				const saved: StoredTask = { job: id, index: i, number: entry.number, id: entry.sdk.id, parentId: entry.sdk.parentId,
+					member: entry.sdk.member, memberId: entry.sdk.memberId, task: entry.task, agent: child.agent, model: child.model,
+					reusedFrom: entry.reusedFrom, usage: child.usage, contextPercent: child.contextPercent, ended: entry.ended };
+				const message = child.messages.findLast(m => m.role === "assistant");
+				const answer = child.summary || message?.content.flatMap(p => p.type === "text" ? [p.text] : []).join("\n") || "";
+				const compact = { ...saved, task: saved.task.slice(0, 32768), index: i, status: child.status,
+					usage: { turns: saved.usage.turns, input: saved.usage.input, output: saved.usage.output,
+						cacheRead: saved.usage.cacheRead, cacheWrite: saved.usage.cacheWrite },
+					answer: stripTerminalSequences(answer.slice(0, 4096)) };
+				foregroundTasks.set(saved.id, { id: saved.id, memberId: saved.memberId, n: saved.number,
+					name: saved.member ?? saved.agent, role: saved.agent, status: child.status, parentId: saved.parentId, resumeId: child.resumeId });
+				if (child.status !== "completed" && !continuation.has(entry)) continue;
+				if (child.status === "completed" && child.resumeId) {
+					foregroundHistory.set(child.resumeId, compact);
+					if (foregroundHistory.size > 256) foregroundHistory.delete(foregroundHistory.keys().next().value!);
+				}
+				if (continuation.has(entry)) retained.push({ saved: compact, resumeId: child.status === "completed" ? child.resumeId : undefined });
+			}
 			// Only a single native resume can leave a live foreground worker.
 			const entry = entries[0];
 			if (entry?.child.terminal && entry.child.resumeId) entry.foreground = true;
-			else if (tasks.delete(id)) changed();
+			else {
+				view.delete(id, true);
+				for (const { saved, resumeId } of retained) restoreForeground(saved, resumeId);
+			}
 		},
 		forgetTerminal(terminal: string) {
 			for (const [id, entries] of tasks) {
@@ -785,13 +1050,33 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 			}
 			changed();
 		},
-		delete(id: string) {
-			if (tasks.delete(id)) changed();
+		delete(id: string, keepArchived = false) {
+			if (!keepArchived) for (const [token, saved] of foregroundHistory) {
+				if (saved.job === id) foregroundHistory.delete(token);
+			}
+			const entries = tasks.get(id);
+			if (!entries) return;
+			tasks.delete(id);
+			if (keepArchived) for (const entry of entries) {
+				const member = entry && archived.get(entry);
+				if (member) view.restoreMember(member.saved, member.resumeId, member.readHistory, member.action);
+			}
+			changed();
 		},
 		clear() {
-			for (const entries of tasks.values()) for (const entry of entries) entry?.sdk?.controller.abort();
+			for (const entries of tasks.values()) for (const entry of entries) entry?.sdk?.controller?.abort();
 			tasks.clear();
 			origins.clear();
+			foregroundHistory.clear();
+			foregroundTasks.clear();
+			foregroundRows.length = 0;
+			restored.clear();
+			rememberTask = undefined;
+			memberState = undefined;
+			rosterMembers = undefined;
+			executeReorganization = undefined;
+			rosterChanges.clear();
+			rosterOrder = 0;
 			next = 1;
 			sequence = 0;
 			signals.length = 0;
@@ -803,4 +1088,5 @@ export function createTasksView(fallbackCompletion?: (text: string) => void) {
 			return closing;
 		},
 	};
+	return view;
 }

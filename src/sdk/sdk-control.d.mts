@@ -1,11 +1,27 @@
-export type SdkControlAction = "status" | "cancel" | "cancel-dead" | "steer" | "interrupt" | "pause" | "continue" | "room" | "role" | "say" | "moderate" | "transfer";
+export type SdkControlAction = "status" | "cancel" | "cancel-dead" | "steer" | "interrupt" | "pause" | "continue" | "room" | "role" | "say" | "moderate" | "transfer" | "members";
 
 export type SdkControlRequest =
-	| { action: Exclude<SdkControlAction, "transfer">; id: string; payload?: Record<string, unknown> }
-	| { action: "transfer"; id: string; payload: { leaderId: string | null; expectedParentId: string | null } };
+	| { action: Exclude<SdkControlAction, "transfer" | "members">; id: string; payload?: Record<string, unknown> }
+	| { action: "transfer"; id: string; payload: { leaderId: string | null; expectedParentId: string | null } }
+	| { action: "members"; id: "roster"; payload: MembersPayload };
+
+export type MembersPayload = { action: "preview" } | { action: "archive" | "recall"; previewId: string; memberIds: string[] };
+export function validMembersPayload(payload: unknown): payload is MembersPayload;
+export function publicMembersResult(action: string, result: unknown): unknown;
+
+export type MemberState =
+	| { managerId: string | null; memberState: "busy" | "standby" | "available"; assignable: boolean; standbyReason?: "assigned" | "released" | "team-ended" }
+	| { managerId: null; memberState: "archived"; assignable: false; standbyReason?: never };
+
+export function publicMemberState(memberId: unknown, state: unknown): MemberState | undefined;
 
 export interface SdkControlData {
 	status: string;
+	memberId?: string;
+	managerId?: string | null;
+	memberState?: MemberState["memberState"];
+	standbyReason?: MemberState["standbyReason"];
+	assignable?: boolean;
 	parentId?: string;
 	n?: number;
 	agent?: string;
@@ -29,6 +45,7 @@ export interface SdkControlData {
 	leader?: number | null;
 	error?: string;
 	room?: unknown;
+	result?: unknown;
 }
 
 type Result = SdkControlData | undefined;

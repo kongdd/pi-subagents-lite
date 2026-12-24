@@ -12,7 +12,7 @@ export type MessageKind = (typeof messageKinds)[number];
 const ParticipantObject = Type.Object({
 	name: Type.Optional(Type.String({ maxLength: 120 })),
 	role: Type.Optional(Type.String({ maxLength: 120 })),
-	avatar: Type.Optional(Type.Union(avatars.map((avatar) => Type.Literal(avatar)))),
+	avatar: Type.Optional(Type.Enum(avatars)),
 	model: Type.Optional(Type.String({ maxLength: 200 })),
 	thinkingLevel: Type.Optional(Type.String({ maxLength: 32 })),
 	systemPrompt: Type.Optional(Type.String({ maxLength: 20_000 })),
