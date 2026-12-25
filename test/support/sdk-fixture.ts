@@ -42,10 +42,13 @@ export async function fixture(maxConcurrency?: number, persistent = false, exist
 		model: fake.getModel(), modelRegistry: new ModelRegistry(runtime),
 		sessionManager: { getSessionId: () => "test", ...(persistent && { getSessionFile: () => join(root, "test.jsonl") }) },
 	};
+	const activeTools = new Set<string>();
 	const api = {
 		on(name: string, handler: Function) { (handlers[name] ??= []).push(handler); },
-		registerTool(tool: any) { tools[tool.name] = tool; },
-		getActiveTools: () => Object.keys(tools),
+		registerTool(tool: any) { if (!tools[tool.name]) activeTools.add(tool.name); tools[tool.name] = tool; },
+		getActiveTools: () => [...activeTools],
+		getAllTools: () => Object.keys(tools).map(name => ({ name })),
+		setActiveTools(names: string[]) { activeTools.clear(); for (const name of names) activeTools.add(name); },
 		registerCommand(name: string, command: any) { commands[name] = command; },
 		sendMessage(message: { customType: string; content: string; display: boolean }, options: unknown) {
 			sent.push({ customType: message.customType, content: message.content, display: message.display, options });
@@ -72,6 +75,8 @@ export async function fixture(maxConcurrency?: number, persistent = false, exist
 		changeModel: async (target: string, model: string) =>
 			(await tools.subagent_changeModel.execute("change", { target, model }, undefined, undefined, ctx)).content[0].text as string,
 		taskModel: (text: string) => commands.taskmodel.handler(text, ctx),
+		subagents: (args: string) => commands.subagents.handler(args, ctx),
+		activeTools: () => [...activeTools],
 		run: (args: object, confirm = ctx.ui.confirm) => tools.subagent.execute("call", args, undefined, undefined, { ...ctx, ui: { ...ctx.ui, confirm } }),
 		async reload() {
 			for (const stop of handlers.session_shutdown) await stop({ reason: "reload" });

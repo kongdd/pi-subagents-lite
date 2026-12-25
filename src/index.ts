@@ -30,12 +30,13 @@ import {
 	type ModelRuntime,
 	resolveCliModel,
 	type ToolDefinition,
+	withFileMutationQueue,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Spacer, stripTerminalSequences, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { createPanel, Discussion, type JoinDiscussion, type Speech } from "./discussion.ts";
-import { readMaxConcurrency } from "./agents/model-config.ts";
+import { modelConfigPath, readEnabledSetting, readMaxConcurrency, resolveEnabled, updateEnabled } from "./agents/model-config.ts";
 import { modelSettingsCommand } from "./agents/model-settings.ts";
 import { type AgentConfig, type AgentScope, discoverAgents, resolveAgentThinking, splitModel } from "./agents/agents.ts";
 import { createChildNotifications } from "./view/child-notifications.ts";
@@ -1289,14 +1290,18 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 	let retired = false;
 	let bindingVersion = 0;
 	const setSubagentTools = (enabled: boolean) => {
-		const active = new Set(pi.getActiveTools());
-		for (const { name } of pi.getAllTools()) {
-			if (name !== "subagent" && !name.startsWith("subagent_")) continue;
-			if (enabled) active.add(name);
-			else active.delete(name);
+		const all = typeof pi.getAllTools === "function" ? pi.getAllTools() : [];
+		if (all.length) {
+			const active = new Set(typeof pi.getActiveTools === "function" ? pi.getActiveTools() : []);
+			for (const { name } of all) {
+				if (name !== "subagent" && !name.startsWith("subagent_")) continue;
+				if (enabled) active.add(name);
+				else active.delete(name);
+			}
+			if (typeof pi.setActiveTools === "function") pi.setActiveTools([...active]);
 		}
-		pi.setActiveTools([...active]);
-		runtime.tasksView.setSubagentsEnabled?.(pi.getActiveTools().includes("subagent"));
+		const active = typeof pi.getActiveTools === "function" ? pi.getActiveTools().includes("subagent") : enabled;
+		runtime.tasksView.setSubagentsEnabled?.(active);
 	};
 	pi.on("session_start", async (event, ctx) => {
 		const manager = ctx.sessionManager;
@@ -1315,7 +1320,8 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 		if (!reusedRuntime) runtime.configurePool(ctx);
 		runtime.attach(pi, ctx, native);
 		const toggle = manager?.getEntries?.().findLast(entry => entry.type === "custom" && entry.customType === "subagents-enabled");
-		if (toggle?.type === "custom" && typeof toggle.data === "boolean") setSubagentTools(toggle.data);
+		const enabled = readEnabledSetting(ctx.cwd) ?? (toggle?.type === "custom" && typeof toggle.data === "boolean" ? toggle.data : true);
+		setSubagentTools(enabled);
 	});
 	pi.on("session_shutdown", async (event) => {
 		if (retired) return;
@@ -1334,19 +1340,28 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 		handoffs.set(manager, { runtime, id, timer });
 	});
 	pi.registerCommand("subagents", {
-		description: "Enable or disable subagent tools for this session (on/off), or configure role models (local/global)",
+		description: "Enable or disable subagents (local on/off by default, or global on/off), or configure role models (local/global)",
 		async handler(args, ctx) {
 			if (retired) return;
-			const action = args.trim();
-			if (action !== "on" && action !== "off") return modelSettingsCommand.handler(args, ctx);
+			const [first, second, ...rest] = args.trim().split(/\s+/).filter(Boolean);
+			const action = !rest.length && (first === "on" || first === "off") ? first : (first === "local" || first === "global") && (second === "on" || second === "off") ? second : undefined;
+			const scope = !rest.length && (first === "local" || first === "global") && action ? first : action ? "local" : undefined;
+			if (!action || !scope) return modelSettingsCommand.handler(args, ctx);
 
-			const enabled = action === "on";
+			const requested = action === "on";
+			const file = modelConfigPath(scope === "local" ? ctx.cwd : undefined);
+			try {
+				await withFileMutationQueue(file, async () => updateEnabled(file, requested));
+			} catch (error) {
+				return ctx.ui.notify(`${file}：${error instanceof Error ? error.message : String(error)}`, "error");
+			}
+			const enabled = resolveEnabled(ctx.cwd);
 			setSubagentTools(enabled);
-			if (enabled && !pi.getActiveTools().includes("subagent")) {
+			if (enabled && typeof pi.getActiveTools === "function" && !pi.getActiveTools().includes("subagent")) {
 				return ctx.ui.notify("The subagent tool is unavailable in this session.", "warning");
 			}
 			pi.appendEntry("subagents-enabled", enabled);
-			ctx.ui.notify(enabled ? "Subagents enabled." : "Subagents disabled. Existing tasks are not stopped.", "info");
+			ctx.ui.notify(enabled ? `Subagents enabled (${scope}).` : `Subagents disabled (${scope}). Existing tasks are not stopped.`, "info");
 		},
 	});
 	registerTaskControls(pi, () => {

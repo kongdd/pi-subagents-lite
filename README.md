@@ -4,7 +4,7 @@ The main agent plans, delegates, and verifies. The built-in roles are `leader`, 
 
 When the `subagent` tool is active, the extension adds a rule to Pi’s default system prompt: delegate simple tasks to `worker` and complex tasks to `leader` with an explicit `team`. The main agent verifies the results and honors requests not to delegate. No `AGENTS.md` changes are needed.
 
-Use `/subagents off` to disable the subagent tools and their prompt rules for this Pi session, and `/subagents on` to re-enable them. Existing tasks are not stopped; use `/tasks` to view or steer them and `/killagents` to cancel them. Resuming a task requires `/subagents on`. Herdr-GitUI hides Swarm creation while delegation is off and preserves the draft. The SDK also rejects stale draft requests.
+Use `/subagents on|off` to enable or disable subagent tools and their prompt rules; the default `local` scope writes `<cwd>/.pi/subagents.json`, and `/subagents global on|off` writes the user-wide default in `~/.pi/agent/subagents.json` (or `$PI_CODING_AGENT_DIR/subagents.json`). Local overrides global; both default to enabled. Existing tasks are not stopped; use `/tasks` to view or steer them and `/killagents` to cancel them. Resuming a task requires subagents enabled. Herdr-GitUI hides Swarm creation while delegation is off and preserves the draft. The SDK also rejects stale draft requests.
 
 ### SDK teams
 
@@ -125,12 +125,13 @@ On a recognized quota error a background SDK worker holds its slot for up to 120
 
 See the [model commands cheat sheet](docs/model-cheat-sheet.md) for AI tool calls and their TUI equivalents.
 
-Use `/subagents` to select a role, then its model and thinking level. Finish or cancel each edit to return to the role list. Press Esc there to save all completed edits and exit. The default `local` scope saves to `<cwd>/.pi/subagents.json`; `/subagents global` edits user defaults. Local overrides global. Reset removes only the selected override. Changes apply to new tasks.
+Use `/subagents` to select a role, then its model and thinking level. Finish or cancel each edit to return to the role list. Press Esc there to save all completed edits and exit. The default `local` scope saves to `<cwd>/.pi/subagents.json`; `/subagents global` edits user defaults. Local overrides global. Reset removes only the selected override. Changes apply to new tasks. Subagent enabling uses the same scopes: `/subagents on|off` (default local) and `/subagents global on|off`; the stored field is `enabled`.
 
 Set per-agent models and thinking levels in `~/.pi/agent/subagents.json` (or `$PI_CODING_AGENT_DIR/subagents.json`):
 
 ```json
 {
+  "enabled": true,
   "maxConcurrency": 128,
   "models": { "scout": "provider/model-id" },
   "thinkingLevels": { "scout": "low", "worker": "medium", "reviewer": "high" }

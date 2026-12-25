@@ -70,6 +70,43 @@ export function roleOverride(models: RoleModels, role: string): unknown {
 	return Object.hasOwn(models, role) ? models[role] : undefined;
 }
 
+export function readEnabled(file = modelConfigPath()): boolean | undefined {
+	try {
+		const source = readSource(file);
+		if (source === undefined) return undefined;
+		const value = record(JSON.parse(source), "配置").enabled;
+		return typeof value === "boolean" ? value : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export function readEnabledSetting(cwd?: string): boolean | undefined {
+	return readEnabled(modelConfigPath(cwd)) ?? readEnabled();
+}
+
+export function resolveEnabled(cwd?: string): boolean {
+	return readEnabledSetting(cwd) ?? true;
+}
+
+export function updateEnabled(file: string, enabled: boolean): boolean {
+	const target = fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() ? fs.realpathSync(file) : file;
+	fs.mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+	const release = lockfile.lockSync(target, { realpath: false });
+	try {
+		const stat = fs.statSync(target, { throwIfNoEntry: false });
+		if (stat && !stat.isFile()) throw new Error("配置须为普通文件");
+		const source = readSource(target);
+		const settings = decode(source);
+		if (settings.data.enabled === enabled) return false;
+		settings.data.enabled = enabled;
+		writeSettings(file, target, source, settings.data, stat);
+		return true;
+	} finally {
+		release();
+	}
+}
+
 export function updateRoleSettings(file: string, expected: RoleSettings, draft: RoleSettings): boolean {
 	const target = fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() ? fs.realpathSync(file) : file;
 	if (isDeepStrictEqual(expected, draft)) return false;
@@ -102,12 +139,16 @@ function saveSettings(file: string, target: string, expected: RoleSettings, draf
 		}
 	}
 	if (!changed) return false;
+	writeSettings(file, target, source, settings.data, stat);
+	return true;
+}
 
+function writeSettings(file: string, target: string, source: string | undefined, data: Record<string, unknown>, stat: fs.Stats | undefined) {
 	const temp = `${target}.${randomUUID()}.tmp`;
 	const fd = fs.openSync(temp, "wx", 0o600);
 	try {
 		try {
-			fs.writeFileSync(fd, JSON.stringify(settings.data, null, 2) + "\n");
+			fs.writeFileSync(fd, JSON.stringify(data, null, 2) + "\n");
 			if (stat) fs.fchmodSync(fd, stat.mode & 0o777);
 			fs.fsyncSync(fd);
 		} finally {
@@ -120,5 +161,4 @@ function saveSettings(file: string, target: string, expected: RoleSettings, draf
 	} finally {
 		fs.rmSync(temp, { force: true });
 	}
-	return true;
 }

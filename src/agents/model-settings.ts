@@ -37,7 +37,7 @@ export const modelSettingsCommand: Parameters<ExtensionAPI["registerCommand"]>[1
 	description: "Set model and thinking level per subagent role",
 	async handler(args, ctx) {
 		const scope = args.trim() || "local";
-		if (scope !== "local" && scope !== "global") return ctx.ui.notify("用法：/subagents [on|off|local|global]", "warning");
+		if (scope !== "local" && scope !== "global") return ctx.ui.notify("用法：/subagents [local|global] on|off，或 /subagents [local|global] 配置角色模型", "warning");
 		const file = modelConfigPath(scope === "local" ? ctx.cwd : undefined);
 		if (ctx.mode !== "tui" || !ctx.hasUI) {
 			const message = `/subagents 仅支持 Pi TUI。也可编辑 ${file} 的 models 和 thinkingLevels 配置。`;

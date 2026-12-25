@@ -11,6 +11,7 @@
 
 - 换模在**下一次模型请求**生效，不改默认值，不适用于讨论席位。优先按任务编号；换供应商前确认其有权接收任务上下文。目标模型必须使用已配置凭据的精确 `provider/model-id`。
 - 当前目录配置是 `<cwd>/.pi/subagents.json`；全局是 `~/.pi/agent/subagents.json`，可用 `$PI_CODING_AGENT_DIR` 改目录。清除覆盖时删除该角色的字段，不写空字符串；保留其他角色和配置项。取值顺序：当前目录 → 全局 → 角色定义 → 主会话。
+- 开关子代理：`/subagents on|off` 默认写当前目录的 `enabled`，`/subagents global on|off` 写全局；默认开启，当前目录覆盖全局。
 
 ## 源码调用速查
 
