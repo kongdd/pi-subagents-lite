@@ -1303,6 +1303,9 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 		const active = typeof pi.getActiveTools === "function" ? pi.getActiveTools().includes("subagent") : enabled;
 		runtime.tasksView.setSubagentsEnabled?.(active);
 	};
+	const setSubagentStatus = (ctx: ExtensionContext, enabled: boolean) => {
+		if (ctx.hasUI && typeof ctx.ui?.setStatus === "function") ctx.ui.setStatus("subagents", enabled ? "subagents on" : "subagents off");
+	};
 	pi.on("session_start", async (event, ctx) => {
 		const manager = ctx.sessionManager;
 		session = manager && { manager, id: manager.getSessionId() };
@@ -1322,6 +1325,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 		const toggle = manager?.getEntries?.().findLast(entry => entry.type === "custom" && entry.customType === "subagents-enabled");
 		const enabled = readEnabledSetting(ctx.cwd) ?? (toggle?.type === "custom" && typeof toggle.data === "boolean" ? toggle.data : true);
 		setSubagentTools(enabled);
+		setSubagentStatus(ctx, enabled);
 	});
 	pi.on("session_shutdown", async (event) => {
 		if (retired) return;
@@ -1357,6 +1361,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 			}
 			const enabled = resolveEnabled(ctx.cwd);
 			setSubagentTools(enabled);
+			setSubagentStatus(ctx, enabled);
 			if (enabled && typeof pi.getActiveTools === "function" && !pi.getActiveTools().includes("subagent")) {
 				return ctx.ui.notify("The subagent tool is unavailable in this session.", "warning");
 			}

@@ -33,11 +33,12 @@ export async function fixture(maxConcurrency?: number, persistent = false, exist
 	const fake = fauxProvider({ provider: "offline", models: [{id: "fixture"}] });
 	runtime.registerNativeProvider(fake.provider);
 	const tools: Record<string, any> = {}, handlers: Record<string, Function[]> = {}, commands: Record<string, any> = {};
-	const labels: any[] = [], notices: string[] = [], sent: { customType: string; content: string; display: boolean; options: unknown }[] = [];
+	const labels: any[] = [], notices: string[] = [], statuses = new Map<string, string>(), sent: { customType: string; content: string; display: boolean; options: unknown }[] = [];
 	const ctx = {
 		cwd: root, mode: "tui", hasUI: true, ui: {
 			notify: (message: string) => notices.push(message),
 			confirm: async (_title: string, message: string) => { notices.push(message); return false; },
+			setStatus: (key: string, text: string | undefined) => { if (text === undefined) statuses.delete(key); else statuses.set(key, text); },
 		},
 		model: fake.getModel(), modelRegistry: new ModelRegistry(runtime),
 		sessionManager: { getSessionId: () => "test", ...(persistent && { getSessionFile: () => join(root, "test.jsonl") }) },
@@ -69,7 +70,7 @@ export async function fixture(maxConcurrency?: number, persistent = false, exist
 	}
 	for (const start of handlers.session_start) await start({reason: "startup"}, ctx);
 	return {
-		fake, runtime, labels, notices, sent, root,
+		fake, runtime, labels, notices, statuses, sent, root,
 		control: (action: string, args: object) => tools[`subagent_${action}`].execute("test", args, undefined, undefined, ctx),
 		models: async (args: object = {}) => (await tools.subagent_model.execute("models", args, undefined, undefined, ctx)).content[0].text as string,
 		changeModel: async (target: string, model: string) =>

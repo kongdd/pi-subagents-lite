@@ -4,7 +4,7 @@ The main agent plans, delegates, and verifies. The built-in roles are `leader`, 
 
 When the `subagent` tool is active, the extension adds a rule to Pi’s default system prompt: delegate simple tasks to `worker` and complex tasks to `leader` with an explicit `team`. The main agent verifies the results and honors requests not to delegate. No `AGENTS.md` changes are needed.
 
-Use `/subagents on|off` to enable or disable subagent tools and their prompt rules; the default `local` scope writes `<cwd>/.pi/subagents.json`, and `/subagents global on|off` writes the user-wide default in `~/.pi/agent/subagents.json` (or `$PI_CODING_AGENT_DIR/subagents.json`). Local overrides global; both default to enabled. Existing tasks are not stopped; use `/tasks` to view or steer them and `/killagents` to cancel them. Resuming a task requires subagents enabled. Herdr-GitUI hides Swarm creation while delegation is off and preserves the draft. The SDK also rejects stale draft requests.
+Use `/subagents on|off` to enable or disable subagent tools and their prompt rules; the default `local` scope writes `<cwd>/.pi/subagents.json`, and `/subagents global on|off` writes the user-wide default in `~/.pi/agent/subagents.json` (or `$PI_CODING_AGENT_DIR/subagents.json`). Local overrides global; both default to enabled. The Pi footer status shows `subagents on` or `subagents off`; Herdr-GitUI shows the same state in its Legion bar. Existing tasks are not stopped; use `/tasks` to view or steer them and `/killagents` to cancel them. Resuming a task requires subagents enabled. Herdr-GitUI hides Swarm creation while delegation is off and preserves the draft. The SDK also rejects stale draft requests.
 
 ### SDK teams
 

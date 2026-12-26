@@ -39,21 +39,26 @@ test("/subagents on/off defaults to local and global scope sets the shared defau
 		const global = join(f.root, "subagents.json");
 		expect(f.activeTools()).toContain("subagent");
 		expect(f.activeTools()).toContain("subagent_status");
+		expect(f.statuses.get("subagents")).toBe("subagents on");
 		await f.subagents("off");
 		expect(JSON.parse(readFileSync(local, "utf8"))).toEqual({ enabled: false });
 		expect(f.activeTools()).not.toContain("subagent");
 		expect(f.activeTools()).not.toContain("subagent_status");
+		expect(f.statuses.get("subagents")).toBe("subagents off");
 		await f.subagents("local on");
 		expect(JSON.parse(readFileSync(local, "utf8"))).toEqual({ enabled: true });
 		expect(f.activeTools()).toContain("subagent");
+		expect(f.statuses.get("subagents")).toBe("subagents on");
 		await f.subagents("global off");
 		expect(JSON.parse(readFileSync(global, "utf8"))).toEqual({ enabled: false });
 		expect(f.activeTools()).toContain("subagent");
 		rmSync(local);
 		await f.subagents("global off");
 		expect(f.activeTools()).not.toContain("subagent");
+		expect(f.statuses.get("subagents")).toBe("subagents off");
 		await f.reload();
 		expect(f.activeTools()).not.toContain("subagent");
+		expect(f.statuses.get("subagents")).toBe("subagents off");
 		expect(existsSync(local)).toBe(false);
 	} finally { await f.close(); }
 });
